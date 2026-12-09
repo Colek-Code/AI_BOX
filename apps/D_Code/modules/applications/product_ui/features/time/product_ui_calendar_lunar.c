@@ -1,8 +1,8 @@
 /**
  * @file product_ui_calendar_lunar.c
- * @brief Checked packed-table conversion adapted from isee15 (MIT).
- * Original copyright (c) 2020 isee15. See calendar_data/LICENSE.isee15.txt.
- * Changes: independent SXTWL tables, bounds, fixed-width types and local symbols.
+ * @brief 基于固定压缩历表的公农历及节气转换实现（适配自 isee15 MIT 历法算法）。
+ * @note Original copyright (c) 2020 isee15. See calendar_data/LICENSE.isee15.txt.
+ *       本工程改用独立生成的 SXTWL 压缩表、定宽类型、边界校验与本地符号。
  */
 #include "modules/applications/product_ui/features/time/product_ui_calendar_lunar.h"
 #include "modules/applications/product_ui/features/time/product_ui_time_domain_internal.h"
@@ -27,6 +27,11 @@ typedef char product_ui_calendar_table_shape_check[
     PRODUCT_UI_CALENDAR_TABLE_COUNT(s_calendar_term_days_packed) == PRODUCT_UI_CALENDAR_MAX_YEAR - PRODUCT_UI_CALENDAR_MIN_YEAR + 1U
     ? 1 : -1];
 
+/**
+ * @brief 将公历日期换算为连续日序号。
+ * @param[in] date 已校验的有效公历日期。
+ * @return 对应的连续日序号。
+ */
 static int32_t product_ui_calendar_serial(const product_ui_date_t *date)
 {
     int32_t month = (date->month + 9) % 12;
@@ -36,12 +41,21 @@ static int32_t product_ui_calendar_serial(const product_ui_date_t *date)
            (month * 306 + 5) / 10 + date->day - 1;
 }
 
+/**
+ * @brief 计算历表基准年 1 月 1 日对应的连续日序号。
+ * @return 历表起点的连续日序号。
+ */
 static int32_t product_ui_calendar_epoch(void)
 {
     static const product_ui_date_t epoch = {PRODUCT_UI_CALENDAR_LUNAR_BASE_YEAR, 1U, 1U};
     return product_ui_calendar_serial(&epoch);
 }
 
+/**
+ * @brief 将连续日序号反算为公历年月日。
+ * @param[in] serial 连续日序号。
+ * @param[out] out 接收反算得到的公历日期，须非空。
+ */
 static void product_ui_calendar_from_serial(int32_t serial,
                                             product_ui_date_t *out)
 {
@@ -59,6 +73,13 @@ static void product_ui_calendar_from_serial(int32_t serial,
     out->day = (uint8_t)(ordinal - (march_month * 306 + 5) / 10 + 1);
 }
 
+/**
+ * @brief 校验公历日期字段合法性及是否在产品查询年份区间内。
+ * @param[in] solar 待校验公历日期指针，允许为空。
+ * @retval PRODUCT_UI_CALENDAR_OK 日期合法且位于产品查询区间内。
+ * @retval PRODUCT_UI_CALENDAR_ERR_ARGUMENT 指针为空或年月日字段非法。
+ * @retval PRODUCT_UI_CALENDAR_ERR_RANGE 年份超出产品查询区间。
+ */
 static product_ui_calendar_result_e product_ui_calendar_validate_solar(
     const product_ui_date_t *solar)
 {
@@ -74,11 +95,18 @@ static product_ui_calendar_result_e product_ui_calendar_validate_solar(
     return PRODUCT_UI_CALENDAR_OK;
 }
 
+/**
+ * @brief 从农历年位图中提取指定月序的天数。
+ * @param[in] bits 当年压缩位图，低位对应各月大小月标记。
+ * @param[in] index 从 0 开始的农历月序号。
+ * @return 该月天数（29 或 30）。
+ */
 static uint8_t product_ui_calendar_month_length(uint32_t bits, uint8_t index)
 {
     return (uint8_t)(29U + ((bits >> index) & 1U));
 }
 
+/** @brief 公历转农历实现；完整合同见 product_ui_calendar_lunar.h。 */
 product_ui_calendar_result_e product_ui_calendar_to_lunar(
     const product_ui_date_t *solar, product_ui_calendar_lunar_t *out)
 {
@@ -135,6 +163,7 @@ product_ui_calendar_result_e product_ui_calendar_to_lunar(
     return PRODUCT_UI_CALENDAR_OK;
 }
 
+/** @brief 农历转公历实现；完整合同见 product_ui_calendar_lunar.h。 */
 product_ui_calendar_result_e product_ui_calendar_to_solar(
     const product_ui_calendar_lunar_t *lunar, product_ui_date_t *out)
 {
@@ -179,6 +208,7 @@ product_ui_calendar_result_e product_ui_calendar_to_solar(
     return PRODUCT_UI_CALENDAR_OK;
 }
 
+/** @brief 查询公历日节气实现；完整合同见 product_ui_calendar_lunar.h。 */
 uint8_t product_ui_calendar_term_for_date(const product_ui_date_t *solar)
 {
     uint16_t year_index;
@@ -200,6 +230,7 @@ uint8_t product_ui_calendar_term_for_date(const product_ui_date_t *solar)
     return PRODUCT_UI_CALENDAR_TERM_NONE;
 }
 
+/** @brief 除夕判定实现；完整合同见 product_ui_calendar_lunar.h。 */
 uint8_t product_ui_calendar_is_year_end(const product_ui_date_t *solar)
 {
     uint32_t tomorrow;

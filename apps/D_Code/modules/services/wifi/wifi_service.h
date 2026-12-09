@@ -52,10 +52,9 @@ typedef enum {
     WIFI_SERVICE_ERR_NOT_FOUND,
     WIFI_SERVICE_ERR_ASSOC_FAIL,
     WIFI_SERVICE_ERR_ASSOC_TIMEOUT,
-    /*
-     * 切网等待期未及时收到可接受的旧 STA 退出确认：
-     * 已关联连接要求 DISCONNECT，未关联且符合条件的尝试可接受 STOP。
-     * 此时新 SSID 尚未开始关联，不能当作关联失败。
+    /**
+     * @brief 切网等待期未及时收到可接受的旧 STA 退出确认。
+     * @note 已关联连接要求 DISCONNECT，未关联且符合条件的尝试可接受 STOP；此时新 SSID 尚未开始关联，不能当作关联失败。
      */
     WIFI_SERVICE_ERR_SWITCH_DISCONNECT_TIMEOUT,
     WIFI_SERVICE_ERR_DHCP_TIMEOUT,

@@ -37,6 +37,7 @@ static DEFINE_SPINLOCK(s_live_lock);
 static uint8_t s_sdk[FULL_MAX_SDK], s_owner[QWEN_AUTH_OWNER_SIZE];
 static uint16_t s_sdk_length, s_owner_length;
 
+/** @brief 检查独立证书区全托管开关；完整合同见 qwen_full_credential.h。 */
 int qwen_full_credential_enabled(void)
 {
     return D_QWEN_FULL_CREDENTIAL_STORE && D_QWEN_AUTH_MODE == D_QWEN_AUTH_MODE_FULL_MANAGED;
@@ -75,6 +76,11 @@ static d_err_t save_record(uint16_t id, const void *data, void *check, uint16_t 
     return D_OK;
 }
 
+/**
+ * @brief 将已知 SDK 序列化格式映射为固定字节长度。
+ * @param[in] format SDK 序列化格式标识。
+ * @return 1.1.0 返回 176，1.3.1 返回 200，未知格式返回 0。
+ */
 static uint16_t serialized_length(uint32_t format)
 {
     if (format == QWEN_FULL_FORMAT_110) return 176U;
@@ -82,6 +88,11 @@ static uint16_t serialized_length(uint32_t format)
     return 0;
 }
 
+/**
+ * @brief 按小端字节序从 4 字节缓冲区解码无符号 32 位整数。
+ * @param[in] p 至少包含 4 字节的有效输入指针。
+ * @return 解码得到的 32 位无符号值。
+ */
 static uint32_t little32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -100,6 +111,7 @@ static int registered_layout(const uint8_t *sdk, int length)
     return (flags & ~mask) == 0 && (flags & 0x1dU) == 0x1dU;
 }
 
+/** @brief 重置阶段并在自旋锁保护下清空运行期凭据与归属副本。 */
 static void clear_live(void)
 {
     s_phase = FULL_CLOSED;
@@ -150,6 +162,7 @@ static d_err_t open_legacy(const uint8_t identity[32], uint8_t mode, uint16_t ta
     return result;
 }
 
+/** @brief 校验并载入原物理 16/33 槽凭据；完整合同见 qwen_full_credential.h。 */
 d_err_t qwen_legacy_credential_open(const uint8_t identity[32])
 {
     clear_live();
@@ -167,6 +180,7 @@ static d_err_t finish_signed_snapshot(int cert_exists)
     return D_OK;
 }
 
+/** @brief 启动前恢复独立证书槽或在均空时回退检查旧槽；完整合同见 qwen_full_credential.h。 */
 d_err_t qwen_full_credential_open(const uint8_t identity[32], uint32_t format)
 {
     full_intent_t saved;
@@ -221,11 +235,13 @@ done:
     return result;
 }
 
+/** @brief 查询当前阶段是否允许首次注册；完整合同见 qwen_full_credential.h。 */
 int qwen_full_credential_can_register(void)
 {
     return s_phase == FULL_EMPTY || s_phase == FULL_DEFERRED;
 }
 
+/** @brief 写入并回读首次注册意图或复用未发出的延后意图；完整合同见 qwen_full_credential.h。 */
 d_err_t qwen_full_credential_reserve(void)
 {
     full_intent_t check;
@@ -240,16 +256,19 @@ d_err_t qwen_full_credential_reserve(void)
     return D_OK;
 }
 
+/** @brief 将尚未发出请求的已保留意图转为本次启动可复用状态；完整合同见 qwen_full_credential.h。 */
 void qwen_full_credential_defer_unsent(void)
 {
     if (s_phase == FULL_RESERVED) s_phase = FULL_DEFERRED;
 }
 
+/** @brief 查询证书记录是否已进入就绪态；完整合同见 qwen_full_credential.h。 */
 int qwen_full_credential_restored(void)
 {
     return s_phase == FULL_READY;
 }
 
+/** @brief 校验运行副本并持久化独立证书快照；完整合同见 qwen_full_credential.h。 */
 d_err_t qwen_full_credential_commit(void)
 {
     d_err_t result = D_ERR_IO;
@@ -285,6 +304,7 @@ finish:
     return result;
 }
 
+/** @brief 在自旋锁下读取指定逻辑槽运行副本；完整合同见 qwen_full_credential.h。 */
 int qwen_full_credential_read(uint16_t id, void *bytes, uint16_t capacity)
 {
     uint16_t length;
@@ -296,6 +316,7 @@ int qwen_full_credential_read(uint16_t id, void *bytes, uint16_t capacity)
     return length <= capacity ? (int)length : VM_DATA_LEN_ERR;
 }
 
+/** @brief 在自旋锁下更新指定逻辑槽运行副本；完整合同见 qwen_full_credential.h。 */
 int qwen_full_credential_write(uint16_t id, const void *bytes, uint16_t length)
 {
     if (!bytes || !length || (id != FULL_SDK_SLOT && id != QWEN_AUTH_VM_OWNER)) return D_ERR_INVALID_ARG;

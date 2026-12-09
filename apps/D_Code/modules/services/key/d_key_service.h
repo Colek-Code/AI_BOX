@@ -36,22 +36,22 @@ typedef struct {
 //*********************************************************************************//
 
 /**
- * @brief 按键回调函数类型
- * @param key_value  SDK 按键值（KEY_POWER / KEY_OK / ...）
- * @param key_action SDK 按键动作（KEY_EVENT_CLICK / LONG / HOLD / UP / ...）
- * @param user_data  注册时传入的用户数据
+ * @brief 按键回调函数类型。
+ * @param[in] key_value SDK 按键值（KEY_POWER / KEY_OK / ...）。
+ * @param[in] key_action SDK 按键动作（KEY_EVENT_CLICK / LONG / HOLD / UP / ...）。
+ * @param[in] user_data 注册时传入的用户数据。
  * @return UNHANDLED=0；CONSUMED=1或REJECTED=2均阻止fallback，非法结果按拒绝处理。
  * @note 返回消费不表示异步业务完成；回调在注册表锁外执行，不可从ISR派发。
  */
 typedef int (*d_key_handler_t)(uint8_t key_value, uint8_t key_action, void *user_data);
 
 /**
- * @brief 事件总线广播的按键事件数据
- * @note  通过 EVT_KEY_ACTION 事件分发，HOLD 动作不广播
+ * @brief 事件总线广播的按键事件数据。
+ * @note 通过 EVT_KEY_ACTION 事件分发，HOLD 动作不广播。
  */
 typedef struct {
     uint8_t key_value;   /* SDK 按键值（KEY_POWER、KEY_OK 等）。 */
-    uint8_t key_action;  /* KEY_EVENT_CLICK/LONG/UP/... */
+    uint8_t key_action;  /* SDK 按键动作（KEY_EVENT_CLICK、LONG、UP 等）。 */
 } d_key_event_t;
 
 //*********************************************************************************//

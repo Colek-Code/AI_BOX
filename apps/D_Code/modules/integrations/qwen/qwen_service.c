@@ -7,6 +7,7 @@
 #if D_FEATURE_QWEN
 
 #include "qwen_service.h"
+#include "qwen_service_internal.h"
 #include "qwen_net.h"
 #include "qwen_auth_port.h"
 #include "qwen_access.h"
@@ -64,8 +65,6 @@ static uint16_t s_key_calls;
 static uint8_t s_key_closing;
 #define QWEN_SERVICE_TASK_PRIO 10
 #define QWEN_SERVICE_TASK_STACK (8U * 1024U)
-#define QWEN_TEXT_EVENT_MAX_LEN D_EVENT_DATA_MAX
-#define QWEN_TEXT_LOG_PREVIEW_LEN 96U
 #define QWEN_WSS_RECONNECT_DELAY_MS 3000U
 #define QWEN_WSS_RECONNECT_DELAY_MAX_MS 12000U
 #define QWEN_MS_PER_SECOND 1000U
@@ -82,7 +81,6 @@ static uint8_t s_key_closing;
 #else
 #define QWEN_DIALOG_LOCAL_DRAIN_TIMEOUT_MS 90000U
 #endif
-#define QWEN_CMD_CHANGE_TEXT "change"
 
 #ifndef D_QWEN_PTT_KEY_VALUE
 #define D_QWEN_PTT_KEY_VALUE D_KEY_PTT
@@ -126,12 +124,6 @@ static void qwen_on_xiaole_event(const d_event_t *event, void *user_data);
 #endif
 #if D_FEATURE_POWER_CONTROL
 static d_err_t qwen_service_prepare_shutdown(void *user_data);
-#endif
-
-#ifdef D_QWEN_TRACE_ENABLE
-#define QWEN_TRACE(fmt, ...) LOGD(TAG, fmt, ##__VA_ARGS__)
-#else
-#define QWEN_TRACE(fmt, ...) do { } while (0)
 #endif
 
 typedef enum {
@@ -199,7 +191,7 @@ typedef struct {
     uint8_t wakeup_start_pending;
     uint32_t wakeup_start_ms;
 #endif
-    uint32_t microphone_generation;
+    uint32_t microphone_generation; /**< 会话锁保护，当前代次已通过小乐停止屏障。 */
     uint32_t wifi_revision;
     volatile uint32_t sdk_calls;
 #if D_QWEN_HAL_ACCEPT_TEST_ENABLE
@@ -217,9 +209,39 @@ typedef struct {
 
 static qwen_context_t s_qwen_ctx;
 static qwen_session_policy_t s_session;
-/* 唯一工作任务持有；未知期限令牌只准许当前代次的一次新握手。 */
-static uint8_t s_wss_token_ready;
-static uint32_t s_wss_token_generation;
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+/* 会话锁保护启动意图。鉴权清理只保留尚未消费的申请，已交给提示音任务的票据不能重发。 */
+static struct {
+    uint32_t ticket;
+    uint32_t generation;
+    uint32_t created_ms;
+    enum {
+        QWEN_WAKE_IDLE, QWEN_WAKE_RESERVING, QWEN_WAKE_PENDING,
+        QWEN_WAKE_HANDOFF, QWEN_WAKE_SUBMITTING, QWEN_WAKE_ACTIVE
+    } phase;
+    uint8_t handoff_calls;       /**< 锁外短调用的在途数，清理关闭准入后等待归零。 */
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    uint8_t standby_auth_active; /**< 已注册设备即将进入或正在执行可接续的待机取票。 */
+    uint32_t standby_generation; /**< 待机 HTTPS 开始时的会话代次。 */
+    uint32_t standby_intent;     /**< 待机 HTTPS 开始时的启动意图编号。 */
+    uint32_t intent;             /**< 唤醒票据绑定的启动意图，鉴权重建不产生新意图。 */
+    uint8_t is_fast;             /**< 此次本地交接由录音任务独占推进。 */
+    uint8_t is_peer_ready;       /**< 当前代次已收到音乐释放确认。 */
+    uint32_t stop_ticket;        /**< 小乐停止事务编号，零表示尚未提交。 */
+#endif
+} s_wake;
+#endif
+/* 由会话锁保护。清理只撤销当前票据，后续启动继续分配，避免复用旧队列项。 */
+static uint32_t s_capture_serial;
+static uint32_t s_capture_generation;
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+static uint32_t s_capture_feed_ms; /**< 同票据首次 SPEECH_START 的受理时刻，区分硬件确认前后的超时。 */
+static uint32_t s_capture_open_ms; /**< 仅 BUFFERING 有效，按采集票据在会话锁内读写。 */
+#endif
+static void qwen_capture_request(uint32_t generation, uint8_t arm);
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+static uint8_t qwen_finish_preroll_stop(void);
+#endif
 /* MMI 中断与本地排空都在状态锁内登记；异步 STOP 尚未执行时也能拒绝旧排空。 */
 static struct {
     uint32_t session, player;
@@ -235,9 +257,7 @@ static uint32_t s_alarm_hold_token;
 static uint8_t s_alarm_suspended_auto;
 static uint8_t s_alarm_saved_auto;
 #endif
-static const char *qwen_state_name(qwen_state_e state);
 static void qwen_set_state(qwen_state_e state);
-static void qwen_post_error_event(int32_t code);
 static int32_t qwen_on_mmi_event(uint32_t event, void *param);
 static void qwen_handle_wss_disconnected(void);
 static d_err_t qwen_map_sdk_err(int32_t ret);
@@ -352,7 +372,7 @@ static void qwen_sdk_leave(void)
 }
 
 /**
- * @brief 限时等待同步 SDK 借用及按键资源借用全部归还。
+ * @brief 限时等待同步 SDK、按键和本地交接短调用全部归还。
  * @param[in] timeout_ms 最多等待毫秒数。
  * @return 全部归还返回 D_OK，超时返回 D_ERR_TIMEOUT。
  * @note 等待不持会话或上下文锁，超时不能开始销毁借用资源。
@@ -364,6 +384,9 @@ static d_err_t qwen_wait_sdk_calls(uint32_t timeout_ms)
         uint8_t borrowed;
         spin_lock(&s_qwen_session_lock);
         borrowed = s_qwen_ctx.sdk_calls != 0U || s_key_calls != 0U;
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+        borrowed |= s_wake.handoff_calls != 0U;
+#endif
         spin_unlock(&s_qwen_session_lock);
         if (!borrowed) return D_OK;
         if ((uint32_t)(timer_get_ms() - started) >= timeout_ms) return D_ERR_TIMEOUT;
@@ -399,14 +422,26 @@ static void qwen_ctx_unlock(void)
  */
 static void qwen_request_cleanup(const char *reason, uint8_t preserve)
 {
+    uint32_t previous_generation;
+    uint32_t cleanup_generation;
 #if D_FEATURE_AI_ALARM
     qwen_local_tool_session(qwen_session_generation(), 0U);
 #endif
     spin_lock(&s_qwen_session_lock);
+    previous_generation = s_session.generation;
     qwen_session_policy_cleanup(&s_session, preserve);
+    cleanup_generation = s_session.generation;
     s_qwen_ctx.cleanup_retry = 1U;
     if (!preserve) s_qwen_ctx.is_wss_reconnect_pending = 0U;
     spin_unlock(&s_qwen_session_lock);
+    /* 鉴权刷新或重连可推进代次，同一次启动的 T3 与 T8 因此可能不同代。 */
+    if (preserve && previous_generation != cleanup_generation) {
+#ifdef LOGI
+        LOGI(TAG, "session preserve prev_gen=%u gen=%u t_ms=%u reason=%s",
+             (unsigned)previous_generation, (unsigned)cleanup_generation,
+             (unsigned)timer_get_ms(), reason ? reason : "unknown");
+#endif
+    }
     qwen_schedule_work(reason);
 }
 
@@ -423,6 +458,9 @@ static void qwen_restore_idle_wakeup(void)
     d_err_t result;
 #if D_LOCAL_PROMPT_ENABLE
     if (d_local_prompt_alarm_requested()) return;
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+    if (d_local_prompt_wakeup_close(0U, 0U, 0U) != D_OK) return;
+#endif
 #endif
 
 #if D_FEATURE_POWER_CONTROL
@@ -460,6 +498,52 @@ static void qwen_restore_idle_wakeup(void)
 #endif
 }
 
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+/**
+ * @brief 服务任务在清理或建链前封闭本次反馈。清理重连仅保留尚未提交的意图。
+ * @param[in] cancel 清理时立即打断，正常建链允许已起播的短音结束。
+ * @return 提示音完全释放后返回 D_OK，停止失败保留所有权供受控重试。
+ * @note 仅服务任务调用。在会话锁外等待起播窗口和释放屏障，失败时保留原票据。
+ */
+static d_err_t qwen_wakeup_release(uint8_t cancel)
+{
+    uint32_t ticket, created_ms, intent;
+    d_err_t result;
+    spin_lock(&s_qwen_session_lock);
+    /* 清理必须排空借用。建链已复核同行，同代重复 begin 不撤销已完成的短音交接。 */
+    if ((cancel && s_wake.handoff_calls) ||
+        (!cancel && s_wake.phase != QWEN_WAKE_IDLE && s_wake.phase != QWEN_WAKE_ACTIVE)) {
+        spin_unlock(&s_qwen_session_lock);
+        return D_ERR_BUSY;
+    }
+    intent = s_wake.ticket;
+    ticket = (s_wake.phase == QWEN_WAKE_ACTIVE || s_wake.phase == QWEN_WAKE_SUBMITTING) ? intent : 0U;
+    created_ms = s_wake.created_ms;
+    spin_unlock(&s_qwen_session_lock);
+    /* 缓存令牌可能使准备早于首个提示音任务周期结束。仅在原时效内等已提交的 START。 */
+    if (ticket && !cancel) {
+        d_local_prompt_source_snapshot_t cue;
+        while ((uint32_t)(timer_get_ms() - created_ms) < D_LOCAL_PROMPT_WAKEUP_WINDOW_MS &&
+               qwen_session_allows_business()) {
+            d_local_prompt_get_source_snapshot(D_LOCAL_PROMPT_WAKEUP, &cue);
+            if (cue.generation != ticket || cue.playing || (!cue.pending && !cue.owned) ||
+                cue.error != D_OK) break;
+            os_time_dly(1);
+        }
+    }
+    result = d_local_prompt_wakeup_close(ticket, cancel, QWEN_SESSION_HANDOFF_MS);
+    if (result == D_OK) {
+        spin_lock(&s_qwen_session_lock);
+        if (intent == s_wake.ticket && (ticket || (cancel && !s_session.requested)))
+            s_wake.phase = QWEN_WAKE_IDLE;
+        else if (cancel && intent == s_wake.ticket && s_wake.phase == QWEN_WAKE_HANDOFF)
+            s_wake.phase = QWEN_WAKE_PENDING;
+        spin_unlock(&s_qwen_session_lock);
+    }
+    return result;
+}
+#endif
+
 /**
  * @brief 由唯一工作任务排空借用、停止音频与运输，再受检清理 SDK。
  * @return 全部收尾成功返回 D_OK；返回首个等待或清理错误，SDK deinit 失败锁存致命状态。
@@ -471,18 +555,27 @@ static d_err_t qwen_worker_cleanup(void)
     d_err_t transport_result;
     d_err_t result;
     uint8_t fatal = 0U;
-    s_wss_token_ready = 0U;
+    /* 清理意图已在会话锁内撤销握手资格。 */
 #if D_FEATURE_AI_ALARM
     qwen_local_tool_session(qwen_session_generation(), 0U);
     qwen_local_tool_tick((uint32_t)timer_get_ms());
 #endif
 
-    if (s_session.fatal) return D_ERR_IO;
-    /* 同时关闭公开按键资源准入；先前借用的按键调用必须返回，工作任务才能销毁资源。 */
+    /* 在会话锁内检查致命状态并关闭按键资源准入，等待在锁外完成。 */
     spin_lock(&s_qwen_session_lock);
+    if (s_session.fatal) {
+        spin_unlock(&s_qwen_session_lock);
+        return D_ERR_IO;
+    }
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    s_wake.standby_auth_active = 0U;
+#endif
     s_qwen_ctx.cleanup_active = 1U;
     spin_unlock(&s_qwen_session_lock);
     result = qwen_wait_sdk_calls(QWEN_SESSION_HANDOFF_MS);
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+    if (result == D_OK) result = qwen_wakeup_release(1U);
+#endif
     if (result != D_OK) {
         qwen_audio_stop_all();
         spin_lock(&s_qwen_session_lock);
@@ -495,16 +588,18 @@ static d_err_t qwen_worker_cleanup(void)
     s_qwen_ctx.want_wss_connected = 0U;
     s_qwen_ctx.is_speech_active = 0U;
     /* PTT重连保留原按键请求；完整结束或Duplex模式清除按键状态。 */
+    spin_lock(&s_qwen_session_lock);
+    s_qwen_ctx.microphone_generation = 0U;
     if ((D_QWEN_DIALOG_MODE != D_QWEN_DIALOG_MODE_PUSH2TALK) ||
         !s_session.requested) {
         s_qwen_ctx.is_ptt_key_down = 0U;
         s_qwen_ctx.is_ptt_start_pending = 0U;
     }
+    spin_unlock(&s_qwen_session_lock);
     s_qwen_ctx.is_text_request_ready = 0U;
     s_qwen_ctx.ready_cue_pending = 0U;
     s_qwen_ctx.is_idle_goodbye_pending = 0U;
     s_qwen_ctx.is_mmi_reinit_pending = 0U;
-    s_qwen_ctx.microphone_generation = 0U;
     qwen_set_dialog_phase(QWEN_DIALOG_PHASE_IDLE, "session_cleanup");
 
     audio_result = qwen_audio_stop_all_wait(QWEN_SESSION_HANDOFF_MS);
@@ -528,28 +623,28 @@ static d_err_t qwen_worker_cleanup(void)
     spin_lock(&s_qwen_session_lock);
     /* 令牌刷新或运输恢复保留用户对话意图；只有会话真正结束才重置欢迎语，包括清理期间再次停止。 */
     if (!s_session.requested) s_qwen_ctx.ready_cue_sent = 0U;
+    if (result == D_OK && !s_session.requested) {
+#if D_PRODUCT_MUSIC_ENABLE
+        const uint32_t released_generation = s_audio_peer_generation;
+        s_audio_peer_generation = 0U;
+#endif
+        /* 释放期间保持 cleanup_pending，新启动不能跨过上一次的前台归还。 */
+        spin_unlock(&s_qwen_session_lock);
+#if D_LOCAL_PROMPT_ENABLE
+        d_local_prompt_foreground_end();
+#endif
+#if D_PRODUCT_MUSIC_ENABLE
+        if (s_audio_peer != NULL && released_generation) s_audio_peer->release(released_generation);
+#endif
+        spin_lock(&s_qwen_session_lock);
+    }
     qwen_session_policy_set_cleanup_result(&s_session, result, fatal);
     s_qwen_ctx.cleanup_active = 0U;
     spin_unlock(&s_qwen_session_lock);
     LOGI(TAG, "session cleanup complete=%u result=%d fatal=%u",
          result == D_OK, result, fatal);
     qwen_set_state(result == D_OK ? QWEN_STATE_IDLE : QWEN_STATE_ERROR);
-#if D_LOCAL_PROMPT_ENABLE
-    if (result == D_OK && !s_session.requested) d_local_prompt_foreground_end();
-#endif
-    if (result == D_OK) {
-#if D_PRODUCT_MUSIC_ENABLE
-        {
-            uint32_t released_generation;
-            spin_lock(&s_qwen_session_lock);
-            released_generation = !s_session.requested ? s_audio_peer_generation : 0U;
-            if (released_generation) s_audio_peer_generation = 0U;
-            spin_unlock(&s_qwen_session_lock);
-            if (s_audio_peer != NULL && released_generation) s_audio_peer->release(released_generation);
-        }
-#endif
-        qwen_restore_idle_wakeup();
-    }
+    if (result == D_OK) qwen_restore_idle_wakeup();
     /* 已受理的本地保存即使无 WiFi 也必须在清理后继续，否则离线任务消费 UI 唤醒后可能永久等待。 */
     if (result == D_OK && !s_qwen_ctx.worker_exit &&
         ((s_session.start_error == D_OK && s_qwen_ctx.is_wifi_connected)
@@ -1151,7 +1246,9 @@ static uint8_t qwen_start_idle_goodbye(uint32_t idle_ms)
     s_qwen_ctx.is_speech_active = 0U;
     s_qwen_ctx.is_text_request_ready = 0U;
     s_qwen_ctx.ready_cue_pending = 0U;
+#if D_QWEN_CLOUD_GREETING_ENABLE
     s_qwen_ctx.ready_cue_sent = 1U;
+#endif
     qwen_ctx_unlock();
     qwen_audio_stop_recorder();
 #if (D_QWEN_DIALOG_MODE == D_QWEN_DIALOG_MODE_DUPLEX)
@@ -1238,129 +1335,6 @@ static d_err_t qwen_map_sdk_err(int32_t ret)
 }
 
 /**
- * @brief 借用服务状态诊断名称。
- * @param[in] state 服务状态。
- * @return 静态状态名，未知值返回 UNKNOWN。
- */
-static const char *qwen_state_name(qwen_state_e state)
-{
-    switch (state) {
-    case QWEN_STATE_IDLE:
-        return "IDLE";
-    case QWEN_STATE_REGISTERING:
-        return "REGISTERING";
-    case QWEN_STATE_TOKEN_REQ:
-        return "TOKEN_REQ";
-    case QWEN_STATE_CONNECTING:
-        return "CONNECTING";
-    case QWEN_STATE_READY:
-        return "READY";
-    case QWEN_STATE_LISTENING:
-        return "LISTENING";
-    case QWEN_STATE_THINKING:
-        return "THINKING";
-    case QWEN_STATE_PLAYING:
-        return "PLAYING";
-    case QWEN_STATE_ERROR:
-        return "ERROR";
-    default:
-        return "UNKNOWN";
-    }
-}
-
-/**
- * @brief 记录最终文本长度与至多 96 字节预览。
- * @param[in] label 可空诊断标签。
- * @param[in] text 可空零结尾文本。
- */
-static void qwen_log_final_text(const char *label, const char *text)
-{
-    size_t text_len;
-    size_t preview_len;
-
-    if ((label == NULL) || (text == NULL) || (text[0] == '\0')) {
-        LOGI(TAG, "%s len=0", (label != NULL) ? label : "text");
-        return;
-    }
-
-    text_len = strlen(text);
-    preview_len = text_len;
-    if (preview_len > QWEN_TEXT_LOG_PREVIEW_LEN) {
-        preview_len = QWEN_TEXT_LOG_PREVIEW_LEN;
-    }
-
-    LOGI(TAG, "%s len=%u preview=%.*s%s",
-         label,
-         (unsigned)text_len,
-         (int)preview_len,
-         text,
-         (text_len > preview_len) ? "..." : "");
-}
-
-/**
- * @brief 按事件类型与长度选择同步借用发布或异步值投递。
- * @param[in] event_id ASR 或 LLM 文本事件。
- * @param[in] label 可空日志标签。
- * @param[in] text 可空零结尾文本。
- * @note LLM 与超出异步容量的文本同步发布；消费者不得在回调后保留原指针，事件长度受 uint16_t 上限约束。
- */
-static void qwen_post_text_event(d_event_id_t event_id, const char *label, const char *text)
-{
-    char payload[QWEN_TEXT_EVENT_MAX_LEN];
-    size_t raw_len;
-    size_t copy_len;
-    uint8_t truncated;
-
-    if ((text == NULL) || (text[0] == '\0')) {
-        QWEN_TRACE("%s skipped: empty", (label != NULL) ? label : "text");
-        return;
-    }
-
-    raw_len = strlen(text);
-    truncated = 0U;
-    copy_len = raw_len;
-
-    if ((event_id == EVT_QWEN_LLM_PARTIAL_RESULT) ||
-        (event_id == EVT_QWEN_LLM_RESULT)) {
-        QWEN_TRACE("%s sync len=%u",
-                   (label != NULL) ? label : "text",
-                   (unsigned)raw_len);
-        d_event_publish(event_id, text,
-                        (uint16_t)((raw_len < 0xFFFFU) ?
-                                   (raw_len + 1U) : 0xFFFFU));
-        return;
-    }
-
-    if (copy_len >= sizeof(payload)) {
-        copy_len = sizeof(payload) - 1U;
-        truncated = 1U;
-    }
-
-    if (truncated != 0U) {
-        LOGW(TAG, "%s async limit: raw=%u max=%u, publish sync",
-             (label != NULL) ? label : "text",
-             (unsigned)raw_len,
-             (unsigned)sizeof(payload));
-        d_event_publish(event_id, text, (uint16_t)((raw_len < 0xFFFFU) ? (raw_len + 1U) : 0xFFFFU));
-        return;
-    }
-
-    memcpy(payload, text, copy_len);
-    payload[copy_len] = '\0';
-    QWEN_TRACE("%s len=%u", (label != NULL) ? label : "text", (unsigned)copy_len);
-    d_event_post(event_id, payload, (uint16_t)(copy_len + 1U));
-}
-
-/**
- * @brief 以值载荷异步投递服务错误。
- * @param[in] code 错误码。
- */
-static void qwen_post_error_event(int32_t code)
-{
-    d_event_post(EVT_QWEN_ERROR, &code, sizeof(code));
-}
-
-/**
  * @brief 状态变化时推进快照版本并投递状态值事件。
  * @param[in] state 新服务状态。
  */
@@ -1429,51 +1403,6 @@ static void qwen_restore_state_after_auth_if_needed(qwen_state_e fallback_state)
 }
 
 /**
- * @brief 借用 MMI 事件诊断名称。
- * @param[in] event MMI 事件编号。
- * @return 静态名称，未列值返回 UNKNOWN。
- */
-static const char *qwen_mmi_event_name(uint32_t event)
-{
-    switch (event) {
-    case C_MMI_EVENT_USER_CONFIG:
-        return "USER_CONFIG";
-    case C_MMI_EVENT_DATA_INIT:
-        return "DATA_INIT";
-    case C_MMI_EVENT_SPEECH_READY:
-        return "SPEECH_READY";
-    case C_MMI_EVENT_SPEECH_PREPARE:
-        return "SPEECH_PREPARE";
-    case C_MMI_EVENT_SPEECH_START:
-        return "SPEECH_START";
-    case C_MMI_EVENT_SPEECH_INTERRUPT:
-        return "SPEECH_INTERRUPT";
-    case C_MMI_EVENT_ASR_START:
-        return "ASR_START";
-    case C_MMI_EVENT_ASR_INCOMPLETE:
-        return "ASR_INCOMPLETE";
-    case C_MMI_EVENT_ASR_COMPLETE:
-        return "ASR_COMPLETE";
-    case C_MMI_EVENT_ASR_END:
-        return "ASR_END";
-    case C_MMI_EVENT_LLM_INCOMPLETE:
-        return "LLM_INCOMPLETE";
-    case C_MMI_EVENT_LLM_COMPLETE:
-        return "LLM_COMPLETE";
-    case C_MMI_EVENT_TTS_START:
-        return "TTS_START";
-    case C_MMI_EVENT_TTS_END:
-        return "TTS_END";
-    case C_MMI_EVENT_DATA_DEINIT:
-        return "DATA_DEINIT";
-    case C_MMI_EVENT_HEARTBEAT:
-        return "HEARTBEAT";
-    default:
-        return "UNKNOWN";
-    }
-}
-
-/**
  * @brief 告别在途时清除上行与文本标记并拒绝迟到 ASR。
  * @param[in] event 用于日志的 ASR 事件编号。
  * @return 告别在途返回 1，否则为 0。
@@ -1493,27 +1422,6 @@ static uint8_t qwen_idle_goodbye_ignore_asr(uint32_t event)
          qwen_dialog_phase_name(s_qwen_ctx.dialog_phase),
          (unsigned)s_qwen_ctx.dialog_round_id);
     return 1U;
-}
-
-/**
- * @brief 借用 WiFi、NTP 与 WSS 总线事件名称。
- * @param[in] event 服务事件编号。
- * @return 静态事件名或 UNKNOWN。
- */
-static const char *qwen_service_event_name(uint32_t event)
-{
-    switch (event) {
-    case EVT_WIFI_CONNECTED:
-        return "WIFI_CONNECTED";
-    case EVT_WIFI_DISCONNECTED:
-        return "WIFI_DISCONNECTED";
-    case EVT_NTP_SYNCED:
-        return "NTP_SYNCED";
-    case EVT_QWEN_WSS_DISCONNECTED:
-        return "QWEN_WSS_DISCONNECTED";
-    default:
-        return "UNKNOWN";
-    }
 }
 
 /**
@@ -1642,24 +1550,6 @@ static void qwen_schedule_work(const char *reason)
  */
 static void qwen_tool_wake(void) { qwen_schedule_work("local_tool"); }
 #endif
-
-/**
- * @brief 识别未知域中固定 change 兼容命令。
- * @param[in] msg 可空命令值对象。
- * @return 匹配返回 1，否则为 0。
- */
-static uint8_t qwen_cmd_is_general_change(const qwen_cmd_msg_t *msg)
-{
-    if (msg == NULL) {
-        return 0U;
-    }
-
-    if (msg->domain != QWEN_CMD_DOMAIN_UNKNOWN) {
-        return 0U;
-    }
-
-    return (strcmp(msg->text, QWEN_CMD_CHANGE_TEXT) == 0) ? 1U : 0U;
-}
 
 /**
  * @brief 按播放器代次核对本地 TTS 排空事件，再完成告别或恢复空闲。
@@ -1875,6 +1765,9 @@ static int qwen_service_handle_wifi_reconfig_key(void)
 #endif
 
     /* 整个调用含等待回调状态都保留事务占用；forget_saved 尚在执行时，维护与反初始化不能报告完成。 */
+#if D_FEATURE_POWER_CONTROL
+    if (power_ctrl_is_shutting_down()) return 1;
+#endif
     spin_lock(&s_qwen_session_lock);
     if (!s_qwen_ctx.service_ready || s_qwen_ctx.wifi_reconfig_active
 #if D_BOARD_BOX_ADKEY
@@ -1887,9 +1780,6 @@ static int qwen_service_handle_wifi_reconfig_key(void)
 #endif
 #if D_FEATURE_OTA
         || s_maintenance_hold
-#endif
-#if D_FEATURE_POWER_CONTROL
-        || power_ctrl_is_shutting_down()
 #endif
         ) { spin_unlock(&s_qwen_session_lock); return 1; }
     s_qwen_ctx.wifi_reconfig_active = 1U;
@@ -2062,46 +1952,192 @@ static int qwen_auth_admitted(uint32_t generation)
 }
 
 /**
+ * @brief 已注册设备待机取票期间，允许紧邻的首次启动接续同一笔 HTTPS。
+ * @param[in] generation 待机准备开始时的会话代次。
+ * @return 原代次仍准入或恰好转为有效新请求时返回非零。
+ * @note 仅给已注册的待机取票使用。取消、换身份和维护均触发清理，不能跨清理继续发送。
+ */
+static int qwen_standby_auth_admitted(uint32_t generation)
+{
+    if (qwen_auth_admitted(generation)) return 1;
+    if (!qwen_auth_admitted(generation + 1U)) return 0;
+    spin_lock(&s_qwen_session_lock);
+    int promoted = s_session.generation == generation + 1U && qwen_session_policy_allows(&s_session);
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    promoted = promoted && s_wake.standby_auth_active && s_wake.standby_generation == generation &&
+               s_session.intent_id == s_wake.standby_intent + 1U;
+#endif
+    spin_unlock(&s_qwen_session_lock);
+    return promoted;
+}
+
+/**
+ * @brief 在会话锁内核对当前启动及排他占用。
+ * @param[in] generation 工作任务捕获的会话代次。
+ * @return 同代请求仍有效且无维护和闹铃占用时返回非零。
+ */
+static uint8_t qwen_token_session_locked(uint32_t generation)
+{
+    if (s_qwen_ctx.worker_exit || s_session.cleanup_failed || generation != s_session.generation ||
+        !qwen_session_policy_allows(&s_session)) return 0U;
+#if D_FEATURE_OTA
+    if (s_maintenance_hold) return 0U;
+#endif
+#if D_LOCAL_PROMPT_ENABLE
+    if (s_alarm_hold_token) return 0U;
+#endif
+    return 1U;
+}
+
+/**
+ * @brief 查询锁外的关机和闹铃准入，避免持会话锁调用其他所有者。
+ * @return 已出现更高优先级请求时返回非零。
+ */
+static uint8_t qwen_token_preempted(void)
+{
+#if D_FEATURE_POWER_CONTROL
+    if (power_ctrl_is_shutting_down()) return 1U;
+#endif
+#if D_LOCAL_PROMPT_ENABLE
+    if (d_local_prompt_alarm_requested()) return 1U;
+#endif
+    return 0U;
+}
+
+/**
+ * @brief 在唤醒准备、认证同步和实际握手前共用一次性票据判定。
+ * @param[in] generation 当前会话代次。
+ * @param[in] consume 仅在所有音频交接完成后允许消费已领取的票据。
+ * @return 票据可用于本次启动时返回非零，消费后即使握手失败也不能再次使用。
+ * @note 网络和 SDK 查询仅由工作任务在锁外执行。领取和消费与取消共用会话锁。
+ */
+static uint8_t qwen_token_gate(uint32_t generation, uint8_t consume)
+{
+    uint32_t age_ms;
+    uint8_t allowed, reused, claimed = 0U;
+    const uint32_t limit_ms = D_QWEN_STANDBY_TOKEN_MAX_AGE_MS;
+    if (!s_qwen_ctx.mmi_data_initialized || qwen_token_preempted() ||
+        !qwen_net_is_registered() || qwen_net_is_token_refresh_needed() ||
+        qwen_net_is_token_valid() != 1) return 0U;
+    age_ms = qwen_net_token_age_ms();
+    if (age_ms == UINT32_MAX) return 0U;
+
+    spin_lock(&s_qwen_session_lock);
+    allowed = qwen_token_session_locked(generation) && s_qwen_ctx.mmi_data_initialized;
+    if (allowed && !consume && s_session.token_phase == QWEN_TOKEN_STANDBY_READY &&
+        !s_session.auth_fallback_used && age_ms < limit_ms) {
+        s_session.token_phase = QWEN_TOKEN_CLAIMED;
+        s_session.token_generation = generation;
+        s_session.token_intent = s_session.intent_id;
+        s_session.token_reused = 1U;
+        claimed = 1U;
+    }
+    reused = s_session.token_reused;
+    allowed = allowed && s_session.token_phase == QWEN_TOKEN_CLAIMED &&
+              s_session.token_generation == generation && s_session.token_intent == s_session.intent_id &&
+              (!reused || (!s_session.auth_fallback_used && age_ms < limit_ms));
+    if (allowed && consume) s_session.token_phase = QWEN_TOKEN_CONSUMED;
+    spin_unlock(&s_qwen_session_lock);
+    if (allowed && claimed)
+        LOGI(TAG, "auth reuse T8 gen=%u age_ms=%u t_ms=%u", (unsigned)generation,
+             (unsigned)age_ms, (unsigned)timer_get_ms());
+    return allowed;
+}
+
+/**
+ * @brief 在取票完成后绑定原请求，允许待机请求期间发生唯一一次新启动。
+ * @param[in] generation 开始取票时的会话代次。
+ * @param[in] intent 开始取票时的启动意图编号。
+ * @param[in] requested 非零表示本次为已受理的会话主动取票。
+ * @note 仅工作任务调用。迟到、取消和清理中的结果均不得取得握手资格。
+ */
+static void qwen_token_received(uint32_t generation, uint32_t intent, uint8_t requested)
+{
+    if (qwen_token_preempted()) return;
+    spin_lock(&s_qwen_session_lock);
+    uint8_t current = generation == s_session.generation && intent == s_session.intent_id;
+    uint8_t promoted = !requested && s_session.intent_id == intent + 1U &&
+                       qwen_token_session_locked(generation + 1U);
+    if (current && requested && qwen_token_session_locked(generation)) {
+        s_session.token_phase = QWEN_TOKEN_CLAIMED;
+        s_session.token_generation = generation;
+        s_session.token_intent = intent;
+        s_session.token_reused = 0U;
+    } else if (!requested && !s_session.cleanup_pending && !s_session.cleanup_failed &&
+               !s_session.fatal && !s_qwen_ctx.worker_exit && (current || promoted)) {
+        s_session.token_phase = QWEN_TOKEN_STANDBY_READY;
+    }
+    spin_unlock(&s_qwen_session_lock);
+}
+
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+/**
+ * @brief 在旧准备代次被工作循环丢弃之前结算已接续的待机取票。
+ * @param[in] generation 取票开始时的待机代次。
+ * @param[in] intent 取票开始时的意图编号。
+ * @param[in] result 原 HTTPS 和令牌分析结果。
+ * @return 结果仍属于原待机或合法接续意图时返回非零；撤销、换代或已处理的接续失败返回零。
+ * @note 失败和撤销采集在同一临界区结算。只有原请求可触发一次清理，禁止后台隐式重取。
+ */
+static uint8_t qwen_standby_settle(uint32_t generation, uint32_t intent, d_err_t result)
+{
+    const uint8_t preempted = qwen_token_preempted();
+    spin_lock(&s_qwen_session_lock);
+    const uint8_t eligible = s_wake.standby_auth_active && s_wake.standby_generation == generation &&
+        s_wake.standby_intent == intent && !preempted && !s_session.cleanup_pending &&
+        !s_session.cleanup_failed && !s_session.fatal && !s_qwen_ctx.worker_exit;
+    s_wake.standby_auth_active = 0U;
+    const uint8_t current = eligible && generation == s_session.generation && intent == s_session.intent_id;
+    const uint8_t promoted = eligible && s_session.intent_id == intent + 1U &&
+        qwen_token_session_locked(generation + 1U);
+    const uint8_t failed = promoted && result != D_OK && s_wake.is_fast &&
+        s_wake.generation == s_session.generation && s_wake.intent == s_session.intent_id;
+    if (failed) {
+        s_session.token_fetch_blocked = 1U;
+        qwen_session_policy_failed(&s_session, result);
+        s_qwen_ctx.cleanup_retry = 1U;
+    }
+    spin_unlock(&s_qwen_session_lock);
+    if (failed) {
+        qwen_post_error_event((int32_t)result);
+        qwen_schedule_work("standby_auth_failed");
+    }
+    return current || (promoted && result == D_OK);
+}
+#endif
+
+/**
  * @brief 保留活动会话，按当前建连资格刷新令牌。
  * @param[in] prepare_generation 开始准备时的会话代次。
- * @return 无需更新或认证成功返回 D_OK；需先清理或认证失败返回实际错误。
- * @note 本地令牌过期只限制下一次 Upgrade，不单独销毁已经建立的对话；服务端拒绝、停止和维护仍可撤销。
+ * @return 无需更新或认证成功返回 D_OK，需先清理或认证失败返回实际错误。
+ * @note 本地期限仅约束新握手。已初始化的 MMI 必须先受检清理，再次取票才可进入 SDK。
  */
 static d_err_t qwen_sync_auth_if_needed(uint32_t prepare_generation)
 {
     d_err_t err;
     qwen_state_e auth_prev_state;
-    uint8_t is_registered;
-    uint8_t is_refresh_needed;
-    uint32_t generation;
-    uint8_t requested;
+    uint8_t is_registered = (uint8_t)qwen_net_is_registered();
+    uint32_t generation, intent;
+    uint8_t requested, pending, blocked;
 
-    is_registered = (uint8_t)qwen_net_is_registered();
-    /* 令牌用于 HTTP Upgrade 认证，本地过期只限制下一次连接，不单独销毁已准入对话。
- * 服务端断连或拒绝、用户停止与维护仍会关闭该连接。 */
     if (is_registered && qwen_can_use_live_session()) {
         LOGI(TAG, "auth keep: established WSS; refresh before next connection");
         return D_OK;
     }
-    is_refresh_needed = (uint8_t)qwen_net_is_token_refresh_needed();
     spin_lock(&s_qwen_session_lock);
     generation = s_session.generation;
+    intent = s_session.intent_id;
     requested = qwen_session_policy_allows(&s_session);
+    pending = s_session.cleanup_pending;
+    blocked = s_session.token_fetch_blocked;
     spin_unlock(&s_qwen_session_lock);
-    if (generation != prepare_generation) return D_ERR_NOT_READY;
-    if (requested && qwen_net_is_token_expiry_unknown() &&
-        (!s_wss_token_ready || s_wss_token_generation != generation)) {
-        is_refresh_needed = 1U;
-    }
-    LOGI(TAG, "auth gate: registered=%u token_valid=%u refresh=%u",
-         (unsigned)is_registered,
-         (unsigned)qwen_net_is_token_valid(),
-         (unsigned)is_refresh_needed);
-    if ((is_registered != 0U) && (is_refresh_needed == 0U)) {
-        LOGI(TAG, "auth skip: token still valid");
+    if (pending || generation != prepare_generation || qwen_token_preempted()) return D_ERR_NOT_READY;
+    if (requested && qwen_token_gate(generation, 0U)) {
         qwen_restore_state_after_auth_if_needed(s_qwen_ctx.state);
         return D_OK;
     }
+    /* 回退新票在交接期间失效也必须收尾，不能借 auth_refresh 反复换代取票。 */
+    if (blocked) return D_ERR_IO;
     if (qwen_request_mmi_cleanup_for_auth()) return D_ERR_NOT_READY;
     auth_prev_state = s_qwen_ctx.state;
     if (is_registered == 0U) {
@@ -2118,23 +2154,54 @@ static d_err_t qwen_sync_auth_if_needed(uint32_t prepare_generation)
         }
     }
 
-    s_wss_token_ready = 0U;
-    err = qwen_net_sync_auth(prepare_generation, qwen_auth_admitted);
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    const uint8_t standby = !requested && is_registered;
+    if (qwen_token_preempted()) return D_ERR_NOT_READY;
+#endif
+    spin_lock(&s_qwen_session_lock);
+    if (generation != s_session.generation || intent != s_session.intent_id || s_session.cleanup_pending) {
+        spin_unlock(&s_qwen_session_lock);
+        return D_ERR_NOT_READY;
+    }
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    if (standby) {
+        /* 与小乐受理共用同一把锁。只发布可接续的取票，身份、激活和旧 MMI 均无此资格。 */
+        if (s_session.requested || s_session.connected || s_session.fatal || s_session.cleanup_failed ||
+            !s_session.wifi_ready || !s_session.runtime_allowed || !s_qwen_ctx.worker_prepare_active ||
+            s_qwen_ctx.worker_exit || s_qwen_ctx.cleanup_active || s_qwen_ctx.mmi_data_initialized ||
+            s_qwen_ctx.is_mmi_reinit_pending || s_alarm_hold_token
+#if D_QWEN_ACTIVATION_ENABLE
+            || s_activation_command_active
+#endif
+#if D_FEATURE_OTA
+            || s_maintenance_hold
+#endif
+        ) {
+            spin_unlock(&s_qwen_session_lock);
+            return D_ERR_NOT_READY;
+        }
+        s_wake.standby_generation = generation;
+        s_wake.standby_intent = intent;
+        s_wake.standby_auth_active = 1U;
+    }
+#endif
+    if (requested && s_session.auth_fallback_used) s_session.token_fetch_blocked = 1U;
+    s_session.token_phase = QWEN_TOKEN_EMPTY;
+    spin_unlock(&s_qwen_session_lock);
+    err = qwen_net_sync_auth(prepare_generation, (!requested && is_registered) ?
+                            qwen_standby_auth_admitted : qwen_auth_admitted);
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    if (standby && !qwen_standby_settle(generation, intent, err)) return D_ERR_NOT_READY;
+#endif
     if (err != D_OK) {
         LOGE(TAG, "Qwen auth failed: %d", err);
         qwen_set_state(QWEN_STATE_ERROR);
         return err;
     }
 
-    LOGI(TAG, "auth sync done");
-    if (requested && qwen_net_is_token_expiry_unknown()) {
-        spin_lock(&s_qwen_session_lock);
-        if (generation == s_session.generation && qwen_session_policy_allows(&s_session)) {
-            s_wss_token_generation = generation;
-            s_wss_token_ready = 1U;
-        }
-        spin_unlock(&s_qwen_session_lock);
-    }
+    LOGI(TAG, "auth sync done T8 gen=%u t_ms=%u requested=%u",
+         (unsigned)generation, (unsigned)timer_get_ms(), (unsigned)requested);
+    qwen_token_received(generation, intent, requested);
     qwen_restore_state_after_auth_if_needed(auth_prev_state);
     return D_OK;
 }
@@ -2194,6 +2261,9 @@ static uint8_t qwen_audio_peer_admitted(void)
     uint8_t ready = 0U;
     uint32_t generation;
     if (!qwen_session_allows_business()) return 0U;
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+    if (d_local_prompt_wakeup_close(0U, 0U, 0U) != D_OK) return 0U;
+#endif
     if (s_audio_peer == NULL) return 1U;
     spin_lock(&s_qwen_session_lock);
     generation = s_audio_peer_generation;
@@ -2217,6 +2287,16 @@ static d_err_t qwen_audio_peer_wait(uint32_t generation)
     d_err_t result;
     if (s_audio_peer == NULL) return D_OK;
     spin_lock(&s_qwen_session_lock);
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+    /* 唤醒时已取得同代媒体占用。建链前仍复核实际就绪，避免重复申请和重复 T4。 */
+    if (s_wake.phase == QWEN_WAKE_ACTIVE && s_wake.generation == generation) {
+        spin_unlock(&s_qwen_session_lock);
+        result = s_audio_peer->poll(generation, &ready);
+        if (result != D_OK) return result;
+        return ready && generation == qwen_session_generation() && qwen_session_allows_business()
+               ? D_OK : D_ERR_BUSY;
+    }
+#endif
     s_audio_peer_generation = generation;
     spin_unlock(&s_qwen_session_lock);
     result = s_audio_peer->begin(generation);
@@ -2225,27 +2305,192 @@ static d_err_t qwen_audio_peer_wait(uint32_t generation)
         if (generation != qwen_session_generation() || !qwen_session_allows_business()) return D_ERR_BUSY;
         result = s_audio_peer->poll(generation, &ready);
         if (generation != qwen_session_generation() || !qwen_session_allows_business()) return D_ERR_BUSY;
+#ifdef LOGI
+        if (result == D_OK && ready) {
+            uint32_t now_ms = (uint32_t)timer_get_ms();
+            LOGI(TAG, "T4 peer ready gen=%u t_ms=%u elapsed_ms=%u",
+                 (unsigned)generation, (unsigned)now_ms, (unsigned)(now_ms - started));
+        }
+#endif
         if (result != D_OK || ready) return result;
         os_time_dly(1);
     } while ((uint32_t)((uint32_t)timer_get_ms() - started) < QWEN_SESSION_HANDOFF_MS);
     return D_ERR_TIMEOUT;
 }
 
-/** @brief 在真实握手前消费同代次的令牌资格。
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+/**
+ * @brief 复核唤醒票据所属会话和电源状态，供提示音任务在其锁外调用。
+ * @param[in] ticket 本次启动的独立票据。
+ * @return 会话仍允许本次反馈时返回非零。
+ */
+static uint8_t qwen_wakeup_valid(uint32_t ticket)
+{
+    uint8_t valid;
+    uint8_t ready = 0U;
+    uint32_t generation;
+#if D_FEATURE_POWER_CONTROL
+    if (power_ctrl_is_shutting_down()) return 0U;
+#endif
+    if (!qwen_session_allows_business()) return 0U;
+    generation = qwen_session_generation();
+    if (s_audio_peer && (s_audio_peer->poll(generation, &ready) != D_OK || !ready)) return 0U;
+    spin_lock(&s_qwen_session_lock);
+    valid = (s_wake.phase == QWEN_WAKE_SUBMITTING || s_wake.phase == QWEN_WAKE_ACTIVE) &&
+            ticket == s_wake.ticket &&
+            s_wake.generation == s_session.generation && !s_qwen_ctx.worker_exit &&
+            qwen_session_policy_allows(&s_session);
+    spin_unlock(&s_qwen_session_lock);
+    return valid;
+}
+
+/**
+ * @brief 由已取得交接权的执行者提交唯一短音，前台位和短音提交分别登记短借用。
+ * @param[in] ticket 唤醒意图票据。
+ * @param[in] generation 已完成音乐交接的会话代次。
+ * @return 返回提示音受理结果；交接被撤销时返回 D_ERR_BUSY。
+ * @note 清理先关闭准入再排空借用。提交即使与撤销交错也要留下活动票据供关闭。
+ */
+static d_err_t qwen_wakeup_submit(uint32_t ticket, uint32_t generation)
+{
+    spin_lock(&s_qwen_session_lock);
+    if (s_wake.ticket != ticket || s_wake.phase != QWEN_WAKE_HANDOFF ||
+        generation != s_session.generation || !qwen_session_policy_allows(&s_session) ||
+        s_qwen_ctx.cleanup_active || s_qwen_ctx.worker_exit) {
+        spin_unlock(&s_qwen_session_lock);
+        return D_ERR_BUSY;
+    }
+    const uint32_t created = s_wake.created_ms;
+    s_wake.phase = QWEN_WAKE_SUBMITTING;
+    s_wake.handoff_calls++;
+    spin_unlock(&s_qwen_session_lock);
+    d_local_prompt_foreground_begin();
+    spin_lock(&s_qwen_session_lock);
+    s_wake.handoff_calls--;
+    if (s_wake.ticket != ticket || generation != s_session.generation ||
+        !qwen_session_policy_allows(&s_session) || s_qwen_ctx.cleanup_active || s_qwen_ctx.worker_exit) {
+        spin_unlock(&s_qwen_session_lock);
+        return D_ERR_BUSY;
+    }
+    s_wake.handoff_calls++;
+    spin_unlock(&s_qwen_session_lock);
+    const d_err_t result = d_local_prompt_wakeup_submit(ticket, created, qwen_wakeup_valid);
+    spin_lock(&s_qwen_session_lock);
+    s_wake.handoff_calls--;
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    /* 快速提交冲突由本拍采集失败路径接管，禁止网络任务抢先消费该票。 */
+    if (s_wake.is_fast && result != D_OK && result != D_ERR_NOT_READY && result != D_ERR_TIMEOUT) {
+        spin_unlock(&s_qwen_session_lock);
+        return result;
+    }
+#endif
+    if (ticket == s_wake.ticket && s_wake.phase == QWEN_WAKE_SUBMITTING)
+        s_wake.phase = QWEN_WAKE_ACTIVE;
+    spin_unlock(&s_qwen_session_lock);
+    return result;
+}
+
+/**
+ * @brief 服务任务处理普通唤醒。录音任务已经领取交接时让出，完成方只唤醒一次。
+ * @return 可继续准备网络返回非零，等待受理、清理或失败时让工作循环重新调度。
+ */
+static uint8_t qwen_wakeup_prepare(void)
+{
+    uint32_t ticket, generation;
+    d_err_t result;
+
+    spin_lock(&s_qwen_session_lock);
+    if (s_wake.phase != QWEN_WAKE_PENDING) {
+        uint8_t proceed = s_wake.phase == QWEN_WAKE_IDLE || s_wake.phase == QWEN_WAKE_ACTIVE;
+        spin_unlock(&s_qwen_session_lock);
+        return proceed;
+    }
+    ticket = s_wake.ticket;
+    generation = s_session.generation;
+    spin_unlock(&s_qwen_session_lock);
+    if (!qwen_session_allows_business() || qwen_token_preempted()) return 0U;
+    qwen_prepare_mmi_reinit_if_needed();
+    if (qwen_session_cleanup_pending()) return 0U;
+    if (s_qwen_ctx.mmi_data_initialized && !qwen_wss_is_connected() &&
+        !qwen_token_gate(generation, 0U) && qwen_request_mmi_cleanup_for_auth()) return 0U;
+
+    spin_lock(&s_qwen_session_lock);
+    if (generation != s_session.generation || !qwen_session_policy_allows(&s_session) ||
+        ticket != s_wake.ticket || s_wake.phase != QWEN_WAKE_PENDING) {
+        spin_unlock(&s_qwen_session_lock);
+        return 0U;
+    }
+    s_wake.generation = generation;
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    s_wake.is_fast = 0U;
+#endif
+    s_wake.phase = QWEN_WAKE_HANDOFF;
+    spin_unlock(&s_qwen_session_lock);
+    result = qwen_audio_peer_wait(generation);
+    if (result != D_OK) {
+        if (generation == qwen_session_generation() && qwen_session_allows_business()) {
+            qwen_request_cleanup("media_handoff_failed", 0U);
+            qwen_post_error_event((int32_t)result);
+        }
+        return 0U;
+    }
+    result = qwen_wakeup_submit(ticket, generation);
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    /* 检测事件已完成 T2，再由唯一服务任务排空可能迟到的监听命令。静音和过期也允许静默交接。 */
+    if (result == D_OK || result == D_ERR_NOT_READY || result == D_ERR_TIMEOUT) {
+        result = xiaole_wakeup_stop_wait(QWEN_SESSION_HANDOFF_MS);
+        if (result != D_OK) {
+            qwen_request_cleanup("preroll_mic_handoff", 0U);
+            qwen_post_error_event((int32_t)result);
+            return 0U;
+        }
+        spin_lock(&s_qwen_session_lock);
+        if (generation == s_session.generation && qwen_session_policy_allows(&s_session))
+            s_qwen_ctx.microphone_generation = generation;
+        spin_unlock(&s_qwen_session_lock);
+        qwen_capture_request(generation, 1U);
+        if (!qwen_session_allows_business()) return 0U;
+    }
+#else
+    (void)result;
+#endif
+    return 1U;
+}
+#endif
+
+/**
+ * @brief 在实际建链入口复验 SDK 并消费同代次的握手资格。
  * @param[in] generation 媒体交接前捕获的会话代次。
- * @return 业务仍允许，且未知期限令牌属于本次建连时返回非零。
+ * @return 仅首次成功消费返回非零。
  */
 static uint8_t qwen_worker_authorize_wss(uint32_t generation)
 {
-    uint8_t allowed;
-    uint8_t unknown = qwen_net_is_token_expiry_unknown();
-    if (unknown && !qwen_net_is_token_valid()) return 0U;
+    return qwen_token_gate(generation, 1U);
+}
+
+/**
+ * @brief 只为使用待机票据且收到明确 401 的当前意图安排一次重新鉴权。
+ * @param[in] generation 刚完成握手的会话代次。
+ * @return 已消费回退预算并调度受检清理时返回非零。
+ * @note 清理推进代次并撤销旧票，只有新的启动意图才重置预算。
+ */
+static uint8_t qwen_auth_fallback(uint32_t generation)
+{
+    uint8_t retry;
+    uint32_t intent;
+    if (qwen_token_preempted()) return 0U;
     spin_lock(&s_qwen_session_lock);
-    allowed = generation == s_session.generation && qwen_session_policy_allows(&s_session) &&
-              (!unknown || (s_wss_token_ready && s_wss_token_generation == generation));
-    if (allowed) s_wss_token_ready = 0U;
+    intent = s_session.intent_id;
+    retry = qwen_token_session_locked(generation) && s_session.token_phase == QWEN_TOKEN_CONSUMED &&
+            s_session.token_generation == generation && s_session.token_intent == intent &&
+            s_session.token_reused && !s_session.auth_fallback_used;
+    if (retry) s_session.auth_fallback_used = 1U;
     spin_unlock(&s_qwen_session_lock);
-    return allowed;
+    if (retry) {
+        LOGI(TAG, "auth_fallback status=401 intent=%u gen=%u", (unsigned)intent, (unsigned)generation);
+        qwen_request_cleanup("auth_fallback", 1U);
+    }
+    return retry;
 }
 
 /**
@@ -2259,6 +2504,10 @@ static void qwen_connect_wss_if_needed(void)
     uint8_t was_connected;
 
     if (!qwen_session_allows_business() || qwen_wss_is_connected()) return;
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    /* HTTPS 阻塞期间可能已经触发预录超时，握手前先确认旧麦克风释放。 */
+    if (!qwen_finish_preroll_stop()) return;
+#endif
     /* 新握手复用旧 MMI 前先核对可能丢失的断连通知。 */
     qwen_ctx_lock();
     spin_lock(&s_qwen_session_lock);
@@ -2276,6 +2525,16 @@ static void qwen_connect_wss_if_needed(void)
         return;
     }
     generation = qwen_session_generation();
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+    /* 启动可能落在后台鉴权中途，先让工作循环消费该票据。 */
+    spin_lock(&s_qwen_session_lock);
+    if (s_wake.phase != QWEN_WAKE_IDLE && s_wake.phase != QWEN_WAKE_ACTIVE) {
+        spin_unlock(&s_qwen_session_lock);
+        return;
+    }
+    const uint8_t has_wake_front = s_wake.phase == QWEN_WAKE_ACTIVE;
+    spin_unlock(&s_qwen_session_lock);
+#endif
     qwen_set_state(QWEN_STATE_CONNECTING);
 #if D_PRODUCT_MUSIC_ENABLE
     err = qwen_audio_peer_wait(generation);
@@ -2286,13 +2545,19 @@ static void qwen_connect_wss_if_needed(void)
     }
 #endif
 #if D_LOCAL_PROMPT_ENABLE
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+    if (!has_wake_front) d_local_prompt_foreground_begin();
+    err = qwen_wakeup_release(0U);
+    if (err == D_OK)
+#else
     d_local_prompt_foreground_begin();
-    err = d_local_prompt_wait_stopped(QWEN_SESSION_HANDOFF_MS);
+#endif
+        err = d_local_prompt_wait_stopped(QWEN_SESSION_HANDOFF_MS);
     if (err != D_OK) {
         spin_lock(&s_qwen_session_lock);
         qwen_session_policy_failed(&s_session, err);
-        spin_unlock(&s_qwen_session_lock);
         s_qwen_ctx.cleanup_retry = 1U;
+        spin_unlock(&s_qwen_session_lock);
         qwen_post_error_event((int32_t)err);
         qwen_schedule_work("prompt_handoff_failed");
         return;
@@ -2301,17 +2566,23 @@ static void qwen_connect_wss_if_needed(void)
     qwen_wait_wss_reconnect_if_needed();
     if (!qwen_session_allows_business() || generation != qwen_session_generation()) return;
 #if D_FEATURE_XIAOLE_WAKEUP
-    if (s_qwen_ctx.microphone_generation != generation) {
+    spin_lock(&s_qwen_session_lock);
+    const uint8_t needs_mic_stop = !generation || s_qwen_ctx.microphone_generation != generation;
+    spin_unlock(&s_qwen_session_lock);
+    if (needs_mic_stop) {
         err = xiaole_wakeup_stop_wait(QWEN_SESSION_HANDOFF_MS);
         if (err != D_OK) {
             spin_lock(&s_qwen_session_lock);
             qwen_session_policy_failed(&s_session, err);
-            spin_unlock(&s_qwen_session_lock);
             s_qwen_ctx.cleanup_retry = 1U;
+            spin_unlock(&s_qwen_session_lock);
             qwen_schedule_work("microphone_handoff_failed");
             return;
         }
-        s_qwen_ctx.microphone_generation = generation;
+        spin_lock(&s_qwen_session_lock);
+        if (generation == s_session.generation && qwen_session_policy_allows(&s_session))
+            s_qwen_ctx.microphone_generation = generation;
+        spin_unlock(&s_qwen_session_lock);
     }
 #endif
     if (!qwen_session_allows_business() || generation != qwen_session_generation()) return;
@@ -2323,22 +2594,38 @@ static void qwen_connect_wss_if_needed(void)
         return;
     }
     err = qwen_wss_connect();
+#ifdef LOGI
+    /* T9 是连接接口成功返回时刻，包含运输层启动收发线程后的等待。 */
+    if (err == D_OK) {
+        LOGI(TAG, "T9 wss returned gen=%u t_ms=%u", (unsigned)generation, (unsigned)timer_get_ms());
+    }
+#endif
     if (generation != qwen_session_generation() || !qwen_session_allows_business()) {
         /* 运输失败可能已经要求重连，不能清掉该请求。 */
         qwen_request_cleanup("connect_canceled", 1U);
         return;
     }
+    if (err == QWEN_WSS_ERR_UNAUTHORIZED) {
+        if (qwen_auth_fallback(generation)) return;
+        err = D_ERR_NETWORK;
+    }
     spin_lock(&s_qwen_session_lock);
-    if (err == D_OK) qwen_session_policy_connected(&s_session, 1U);
-    else qwen_session_policy_failed(&s_session, err);
+    if (err == D_OK) {
+        qwen_session_policy_connected(&s_session, 1U);
+        s_session.token_fetch_blocked = 0U;
+    } else {
+        s_session.token_fetch_blocked = 1U;
+        qwen_session_policy_failed(&s_session, err);
+        s_qwen_ctx.cleanup_retry = 1U;
+    }
     spin_unlock(&s_qwen_session_lock);
     if (err != D_OK) {
-        s_qwen_ctx.cleanup_retry = 1U;
         qwen_post_error_event((int32_t)err);
         qwen_schedule_work("connect_failed");
     }
 }
 
+#if D_QWEN_CLOUD_GREETING_ENABLE
 /**
  * @brief 为固定欢迎语取得 SDK 与响应槽，音频预热后重新核对准入并提交。
  * @note 等待在状态锁外；SDK 回调可能早于提交返回，失败回退只修改仍匹配的会话与轮次。
@@ -2448,6 +2735,7 @@ static void qwen_handle_ready_cue_if_needed(void)
     }
     qwen_sdk_leave();
 }
+#endif
 
 /**
  * @brief 消费仍按住的 PTT 意图，准备录音后再次检查按键并启动上行。
@@ -2630,6 +2918,8 @@ static void qwen_service_task(void *priv)
     uint32_t wait_ticks;
     uint32_t generation;
     uint8_t runtime_allowed;
+    uint8_t cleanup_pending;
+    uint8_t retry_cleanup;
 #if D_FEATURE_AI_ALARM
     qwen_tool_notice_e tool_notice_seen = QWEN_TOOL_NOTICE_NONE;
     uint32_t tool_transaction_seen = 0U;
@@ -2667,13 +2957,18 @@ static void qwen_service_task(void *priv)
 #endif
 
         /* 1. 先处理清理和超时；清理未完成时不能进入下一轮准备。 */
-        if (qwen_session_cleanup_pending()) {
-            if (s_qwen_ctx.cleanup_retry && !s_session.fatal) {
-                s_qwen_ctx.cleanup_retry = 0U;
-                (void)qwen_worker_cleanup();
-            }
+        spin_lock(&s_qwen_session_lock);
+        cleanup_pending = s_session.cleanup_pending;
+        retry_cleanup = cleanup_pending && s_qwen_ctx.cleanup_retry && !s_session.fatal;
+        if (retry_cleanup) s_qwen_ctx.cleanup_retry = 0U;
+        spin_unlock(&s_qwen_session_lock);
+        if (cleanup_pending) {
+            if (retry_cleanup) (void)qwen_worker_cleanup();
             continue;
         }
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+        if (!qwen_finish_preroll_stop()) continue;
+#endif
 #if D_FEATURE_AI_ALARM
         if (qwen_local_tool_busy()) {
             qwen_ctx_lock();
@@ -2703,6 +2998,9 @@ static void qwen_service_task(void *priv)
         if (power_ctrl_is_shutting_down()) continue;
 #endif
 
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+        if (!qwen_wakeup_prepare()) continue;
+#endif
         /* 身份 I/O 共享现有后台准备占用；UI 查询不读 Flash，维护需等占用归还。 */
         if (qwen_worker_prepare_begin()) {
             d_err_t identity_result = qwen_access_prepare_identity();
@@ -2731,12 +3029,11 @@ static void qwen_service_task(void *priv)
         runtime_allowed = (uint8_t)qwen_net_is_runtime_allowed();
         spin_lock(&s_qwen_session_lock);
         qwen_session_policy_runtime(&s_session, runtime_allowed);
+        cleanup_pending = s_session.cleanup_pending;
+        if (cleanup_pending) s_qwen_ctx.cleanup_retry = 1U;
         spin_unlock(&s_qwen_session_lock);
-        if (!runtime_allowed || qwen_session_cleanup_pending()) {
-            if (qwen_session_cleanup_pending()) {
-                s_qwen_ctx.cleanup_retry = 1U;
-                qwen_schedule_work("runtime_cleanup");
-            }
+        if (!runtime_allowed || cleanup_pending) {
+            if (cleanup_pending) qwen_schedule_work("runtime_cleanup");
             continue;
         }
         if (pend_result == OS_TIMEOUT && qwen_dialog_phase_is_active()) continue;
@@ -2753,7 +3050,15 @@ static void qwen_service_task(void *priv)
         /* 闲置时保持独立唤醒监听。每次请求连接前再检查过期，
  * 避免空闲刷新令牌按其 TTL 反复销毁 MMI 并重启小乐；此后到达的新请求唤醒下一轮。 */
         spin_lock(&s_qwen_session_lock);
-        if (s_qwen_ctx.mmi_data_initialized && !s_session.requested && !s_session.connected) {
+        /* 受理若早于本次待机取票发布，先回到交接入口。受理或交接完成方已负责唤醒。 */
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+        if (s_wake.phase != QWEN_WAKE_IDLE && s_wake.phase != QWEN_WAKE_ACTIVE) {
+            spin_unlock(&s_qwen_session_lock);
+            continue;
+        }
+#endif
+        if ((s_qwen_ctx.mmi_data_initialized || s_session.token_fetch_blocked) &&
+            !s_session.requested && !s_session.connected) {
             spin_unlock(&s_qwen_session_lock);
             continue;
         }
@@ -2782,9 +3087,10 @@ static void qwen_service_task(void *priv)
             continue;
         }
         if (err != D_OK) {
+            if (s_session.requested && s_session.auth_fallback_used) s_session.token_fetch_blocked = 1U;
             qwen_session_policy_failed(&s_session, err);
-            spin_unlock(&s_qwen_session_lock);
             s_qwen_ctx.cleanup_retry = 1U;
+            spin_unlock(&s_qwen_session_lock);
             qwen_post_error_event((int32_t)err);
             qwen_schedule_work("auth_failed");
             continue;
@@ -2801,7 +3107,9 @@ static void qwen_service_task(void *priv)
 #if (D_QWEN_DIALOG_MODE == D_QWEN_DIALOG_MODE_PUSH2TALK)
         if (qwen_session_allows_business()) qwen_handle_pending_ptt_start();
 #endif
+#if D_QWEN_CLOUD_GREETING_ENABLE
         if (qwen_session_allows_business()) qwen_handle_ready_cue_if_needed();
+#endif
     }
     spin_lock(&s_qwen_session_lock);
     qwen_session_policy_cleanup(&s_session, 0U);
@@ -2827,6 +3135,343 @@ static void qwen_handle_data_init(void)
 }
 
 /**
+ * @brief 检查录音命令仍属于发起它的会话和启动票据。
+ * @param[in] ticket 录音队列带回的非零票据。
+ * @return 调用方持有会话锁时，当代票据仍有效返回非零。
+ */
+static uint8_t qwen_capture_matches_locked(uint32_t ticket)
+{
+    return ticket && s_session.capture_ticket == ticket &&
+           s_capture_generation == s_session.generation && qwen_session_policy_allows(&s_session);
+}
+
+/**
+ * @brief 供录音任务在阻塞准备前后复核启动资格。
+ * @param[in] ticket 随命令传入的启动票据。
+ * @return 票据匹配且会话仍准入时返回非零，媒体同行由音频准入探针复核。
+ */
+static uint8_t qwen_capture_current(uint32_t ticket)
+{
+    uint8_t current;
+    if (!qwen_session_allows_business()) return 0U;
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    if (qwen_token_preempted()) return 0U;
+    d_local_prompt_snapshot_t prompt;
+    d_local_prompt_get_snapshot(&prompt);
+    if (prompt.quiescing) return 0U;
+#endif
+    spin_lock(&s_qwen_session_lock);
+    current = qwen_capture_matches_locked(ticket);
+    spin_unlock(&s_qwen_session_lock);
+    return current;
+}
+
+/**
+ * @brief 接收采集确认，或在发出停止请求时同步撤销当前票据。
+ * @param[in] ticket 录音任务的非零票据；零仅供同步停止入口使用。
+ * @param[in] result 入队或硬件错误，或已进入 FEEDING 的成功确认。
+ * @return 当代采集仍可继续喂数时返回非零。
+ * @note 仅在会话锁内更新事实。预录期间的普通撤销也需唤醒生命周期任务进行受检停止。
+ *       锁外通知 UI，录音任务不等待共享停止或网络返回。
+ */
+static uint8_t qwen_capture_complete(uint32_t ticket, d_err_t result)
+{
+    uint8_t changed;
+    qwen_state_e state;
+
+    spin_lock(&s_qwen_session_lock);
+    if (ticket && !qwen_capture_matches_locked(ticket)) {
+        spin_unlock(&s_qwen_session_lock);
+        return 0U;
+    }
+    if (!ticket && s_session.capture_phase == QWEN_CAPTURE_STOPPING) {
+        /* stop_all_wait 的同步撤销不代表共享 STOP 完成，保留期间到达的上行意图。 */
+        spin_unlock(&s_qwen_session_lock);
+        return 0U;
+    }
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    /* 交接执行者随 ARM 一起撤销，不能留下无人推进的 HANDOFF。 */
+    if (!ticket && s_session.capture_phase == QWEN_CAPTURE_ARMED && s_wake.is_fast &&
+        (s_wake.phase == QWEN_WAKE_HANDOFF || s_wake.phase == QWEN_WAKE_SUBMITTING)) {
+        qwen_session_policy_cleanup(&s_session, 0U);
+        s_qwen_ctx.cleanup_retry = 1U;
+        spin_unlock(&s_qwen_session_lock);
+        qwen_schedule_work("wakeup_handoff_canceled");
+        return 0U;
+    }
+#endif
+    state = s_qwen_ctx.state;
+    if (result != D_OK) {
+        qwen_session_policy_failed(&s_session, result);
+        s_qwen_ctx.cleanup_retry = 1U;
+        spin_unlock(&s_qwen_session_lock);
+        qwen_post_error_event((int32_t)result);
+        qwen_schedule_work("recorder_start_failed");
+        return 0U;
+    }
+    const uint8_t needs_preroll_stop = !ticket && (s_session.capture_phase == QWEN_CAPTURE_ARMED ||
+                                                   s_session.capture_phase == QWEN_CAPTURE_BUFFERING);
+    if (!ticket) s_session.capture_ticket = 0U;
+    changed = s_session.capture_ready != (ticket != 0U) ||
+              s_session.capture_phase == QWEN_CAPTURE_BUFFERING;
+    s_session.capture_phase = needs_preroll_stop ? QWEN_CAPTURE_STOPPING :
+                              (ticket ? QWEN_CAPTURE_FEEDING : QWEN_CAPTURE_IDLE);
+    s_session.capture_feed_requested = 0U;
+    s_session.capture_ready = ticket != 0U;
+    if (changed) s_session.revision++;
+    spin_unlock(&s_qwen_session_lock);
+    if (changed) d_event_post(EVT_QWEN_STATE_CHANGED, &state, sizeof(state));
+    if (needs_preroll_stop) qwen_schedule_work("preroll_stop");
+    return ticket != 0U;
+}
+
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+/**
+ * @brief 在录音任务内推进待机取票期间的媒体交接和小乐停止。
+ * @param[in] ticket 启动时签发的预录票据。
+ * @param[in] wake 独立的唤醒提示票据。
+ * @return D_ERR_BUSY 表示本拍已结束，下一拍继续。硬件错误和撤销均终止本票。
+ * @note 仅此任务推进快速交接。每次只借用一次外部调用，等待回复以及通知服务期间不占用借用计数。
+ */
+static d_err_t qwen_capture_fast_step(uint32_t ticket, uint32_t wake)
+{
+    uint8_t ready = 0U;
+    d_err_t result;
+    spin_lock(&s_qwen_session_lock);
+    if (!qwen_capture_matches_locked(ticket) || s_qwen_ctx.cleanup_active || s_qwen_ctx.worker_exit ||
+        wake != s_wake.ticket || !s_wake.is_fast || s_wake.phase != QWEN_WAKE_HANDOFF ||
+        s_wake.generation != s_session.generation || s_wake.intent != s_session.intent_id) {
+        spin_unlock(&s_qwen_session_lock);
+        return D_ERR_NOT_READY;
+    }
+    const uint32_t generation = s_wake.generation;
+    const uint8_t poll_peer = !s_wake.is_peer_ready;
+    uint32_t stop = s_wake.stop_ticket;
+    s_wake.handoff_calls++;
+    spin_unlock(&s_qwen_session_lock);
+
+    if (poll_peer) {
+        ready = s_audio_peer == NULL;
+        result = s_audio_peer ? s_audio_peer->poll(generation, &ready) : D_OK;
+        if (result == D_ERR_BUSY) result = D_ERR_NOT_READY;
+    } else if (!stop) {
+        result = xiaole_wakeup_stop_begin(&stop);
+        /* 仅在启动或停止消息正在投递时，下一拍重试同一停止事务。 */
+        if (result == D_ERR_BUSY) result = D_OK;
+    } else {
+        result = xiaole_wakeup_stop_poll(stop, &ready);
+        if (result == D_ERR_BUSY) result = D_ERR_IO;
+    }
+    spin_lock(&s_qwen_session_lock);
+    s_wake.handoff_calls--;
+    if (!qwen_capture_matches_locked(ticket) || s_qwen_ctx.cleanup_active || s_qwen_ctx.worker_exit ||
+        wake != s_wake.ticket || s_wake.phase != QWEN_WAKE_HANDOFF) result = D_ERR_NOT_READY;
+    if (result == D_OK) {
+        if (poll_peer) s_wake.is_peer_ready = ready;
+        else if (!ready) s_wake.stop_ticket = stop;
+        else s_qwen_ctx.microphone_generation = generation;
+    }
+    spin_unlock(&s_qwen_session_lock);
+    if (result != D_OK) return result;
+    if (poll_peer && ready) LOGI(TAG, "T4 peer ready gen=%u t_ms=%u fast=1",
+                               (unsigned)generation, (unsigned)timer_get_ms());
+    if (poll_peer || !ready) return D_ERR_BUSY;
+    result = qwen_wakeup_submit(wake, generation);
+    if (result != D_OK && result != D_ERR_NOT_READY && result != D_ERR_TIMEOUT)
+        return result == D_ERR_BUSY ? D_ERR_NOT_READY : result;
+    qwen_schedule_work("wakeup_handoff_complete");
+    return D_ERR_BUSY;
+}
+
+/**
+ * @brief 推进本次唤醒的非阻塞交接，核对已完成的停麦事务、T7 和短音所有权。
+ * @param[in] ticket 录音任务持有的采集票据。
+ * @param[out] released_ms 对应短音实际释放或确认跳过的单调毫秒时刻。
+ * @return D_ERR_BUSY 表示等待，D_OK 表示已释放，其他错误要求取消。
+ * @note 不在会话锁内访问小乐或提示音。握手前即使已关闭准入，原短音票据仍可核对。
+ */
+static d_err_t qwen_capture_handoff_step(uint32_t ticket, uint32_t *released_ms)
+{
+    d_local_prompt_source_snapshot_t cue;
+    uint32_t wake;
+    if (!released_ms) return D_ERR_INVALID_ARG;
+    spin_lock(&s_qwen_session_lock);
+    wake = qwen_capture_matches_locked(ticket) ? s_wake.ticket : 0U;
+    const uint8_t advance = s_wake.is_fast && s_wake.phase == QWEN_WAKE_HANDOFF;
+    const uint8_t stopped = s_qwen_ctx.microphone_generation == s_session.generation;
+    spin_unlock(&s_qwen_session_lock);
+    if (!wake) return D_ERR_NOT_READY;
+    if (advance) return qwen_capture_fast_step(ticket, wake);
+    if (!stopped || xiaole_wakeup_is_running()) return D_ERR_NOT_READY;
+    d_local_prompt_get_source_snapshot(D_LOCAL_PROMPT_WAKEUP, &cue);
+    if (cue.generation != wake || !cue.ready) return D_ERR_NOT_READY;
+    if (cue.error != D_OK) return cue.error == D_ERR_BUSY ? D_ERR_IO : cue.error;
+    if (cue.owned || cue.pending) return D_ERR_BUSY;
+    /* 静音或跳过时也要核对其他来源的在途解码器，零等待查询不授予 STOP 重试。 */
+    d_err_t status = d_local_prompt_wait_stopped(0U);
+    if (status == D_ERR_TIMEOUT) return D_ERR_BUSY;
+    if (status != D_OK) return D_ERR_NOT_READY;
+    *released_ms = cue.released_ms;
+    return D_OK;
+}
+
+/**
+ * @brief 在同一临界区裁决硬件已打开后的预录、正式上行与超时。
+ * @param[in] ticket 当前录音任务票据。
+ * @param[in] expired 已满 50 帧或达到 3 秒时为非零。
+ * @param[in] opened_ms 录音任务首次确认硬件打开的单调时刻。
+ * @return 已受理的 SPEECH_START 优先，否则超时撤销或继续预录。
+ * @note 过期只撤销本轮预录，保留建链请求，下一次正式启动使用新票据。
+ */
+static qwen_preroll_action_e qwen_capture_advance(uint32_t ticket, uint8_t expired, uint32_t opened_ms)
+{
+    qwen_preroll_action_e action = QWEN_PREROLL_ABORT;
+    qwen_state_e state;
+    uint8_t changed = 0U;
+    spin_lock(&s_qwen_session_lock);
+    state = s_qwen_ctx.state;
+    if (qwen_capture_matches_locked(ticket) &&
+        (s_session.capture_phase == QWEN_CAPTURE_ARMED || s_session.capture_phase == QWEN_CAPTURE_BUFFERING)) {
+        /* 首次开麦确认发布前也可能被抢占。早于开麦的请求按有符号差值保留。 */
+        if (s_session.capture_feed_requested &&
+            (int32_t)(s_capture_feed_ms - opened_ms) < (int32_t)QWEN_AUDIO_PREROLL_MS) {
+            action = QWEN_PREROLL_FEED;
+        } else if (expired) {
+            s_session.capture_ticket = 0U;
+            s_session.capture_phase = QWEN_CAPTURE_STOPPING;
+            s_session.capture_repeat = 1U;
+            changed = 1U;
+        } else {
+            action = QWEN_PREROLL_BUFFER;
+            changed = s_session.capture_phase != QWEN_CAPTURE_BUFFERING;
+            if (changed) {
+                s_capture_open_ms = opened_ms;
+                s_session.capture_phase = QWEN_CAPTURE_BUFFERING;
+            }
+        }
+        if (changed) s_session.revision++;
+    }
+    spin_unlock(&s_qwen_session_lock);
+    if (changed) d_event_post(EVT_QWEN_STATE_CHANGED, &state, sizeof(state));
+    if (changed && expired) qwen_schedule_work("preroll_expired");
+    return action;
+}
+#endif
+
+/**
+ * @brief 为离线唤醒预录或正式采集登记票据。
+ * @param[in] generation 请求所属会话代次。
+ * @param[in] arm 非零表示小乐预录意图，待机取票期间可先于媒体交接发放。
+ * @note ARM 不授予开麦权限。正式开始早于硬件打开时只登记同票据的上行意图，录音任务负责推进。
+ */
+static void qwen_capture_request(uint32_t generation, uint8_t arm)
+{
+    uint32_t ticket;
+    d_err_t result;
+    spin_lock(&s_qwen_session_lock);
+    if (generation != s_session.generation || !qwen_session_policy_allows(&s_session)) {
+        spin_unlock(&s_qwen_session_lock);
+        return;
+    }
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    /* 泵送可能正阻塞在共享读取中，迟到的正式开始不能带走已满三秒的旧音频。 */
+    const uint8_t is_expired = !arm && !s_session.capture_feed_requested &&
+        s_session.capture_phase == QWEN_CAPTURE_BUFFERING &&
+        (uint32_t)(timer_get_ms() - s_capture_open_ms) >= QWEN_AUDIO_PREROLL_MS;
+    if (is_expired) {
+        s_session.capture_ticket = 0U;
+        s_session.capture_phase = QWEN_CAPTURE_STOPPING;
+        s_session.capture_repeat = 1U;
+        s_session.revision++;
+    }
+    if (s_session.capture_phase == QWEN_CAPTURE_STOPPING) {
+        const qwen_state_e state = s_qwen_ctx.state;
+        if (!arm) s_session.capture_feed_requested = 1U;
+        spin_unlock(&s_qwen_session_lock);
+        if (is_expired) d_event_post(EVT_QWEN_STATE_CHANGED, &state, sizeof(state));
+        qwen_schedule_work("preroll_stop");
+        return;
+    }
+#endif
+    if (s_session.capture_ticket) {
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+        if (!arm && !s_session.capture_feed_requested &&
+            (s_session.capture_phase == QWEN_CAPTURE_ARMED || s_session.capture_phase == QWEN_CAPTURE_BUFFERING)) {
+            s_capture_feed_ms = timer_get_ms();
+            s_session.capture_feed_requested = 1U;
+        }
+#endif
+        spin_unlock(&s_qwen_session_lock);
+        return;
+    }
+    s_capture_serial++;
+    if (s_capture_serial > QWEN_AUDIO_CAPTURE_TICKET_MAX) s_capture_serial = 1U;
+    ticket = s_capture_serial;
+    s_capture_generation = generation;
+    s_session.capture_ticket = ticket;
+    s_session.capture_phase = arm ? QWEN_CAPTURE_ARMED : QWEN_CAPTURE_STARTING;
+    s_session.capture_feed_requested = 0U;
+    spin_unlock(&s_qwen_session_lock);
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    if (arm) result = qwen_audio_arm_recorder(ticket);
+    else
+#endif
+        result = qwen_audio_start_recorder(ticket);
+    if (result != D_OK) qwen_capture_complete(ticket, result);
+}
+
+/**
+ * @brief 把正式 SPEECH_START 合并到已预留的采集，或按普通入口启动。
+ * @param[in] generation MMI 回调入口取得的会话代次。
+ */
+static void qwen_capture_start(uint32_t generation)
+{
+    qwen_capture_request(generation, 0U);
+}
+
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+/**
+ * @brief 在唯一生命周期工作任务中确认超时预录的底层停止，再接续等待中的正式启动。
+ * @return 允许推进工作返回非零；失败或已换代返回零，由受检清理接管。
+ * @note 录音任务立即清空本地语音。锁外等待双生产者和共享 FIFO，释放确认入队后才可排入下一张启动票。
+ */
+static uint8_t qwen_finish_preroll_stop(void)
+{
+    uint32_t generation;
+    uint8_t resume;
+    d_err_t result;
+    spin_lock(&s_qwen_session_lock);
+    if (s_session.capture_phase != QWEN_CAPTURE_STOPPING) {
+        spin_unlock(&s_qwen_session_lock);
+        return 1U;
+    }
+    generation = s_session.generation;
+    spin_unlock(&s_qwen_session_lock);
+    result = qwen_audio_stop_all_wait(QWEN_SESSION_HANDOFF_MS);
+    spin_lock(&s_qwen_session_lock);
+    if (s_session.generation != generation || !qwen_session_policy_allows(&s_session) ||
+        s_session.capture_phase != QWEN_CAPTURE_STOPPING) {
+        spin_unlock(&s_qwen_session_lock);
+        return 0U;
+    }
+    if (result != D_OK) {
+        qwen_session_policy_failed(&s_session, result);
+        s_qwen_ctx.cleanup_retry = 1U;
+        spin_unlock(&s_qwen_session_lock);
+        qwen_post_error_event((int32_t)result);
+        qwen_schedule_work("preroll_stop_failed");
+        return 0U;
+    }
+    resume = s_session.capture_feed_requested;
+    s_session.capture_feed_requested = 0U;
+    s_session.capture_phase = QWEN_CAPTURE_IDLE;
+    spin_unlock(&s_qwen_session_lock);
+    if (resume) qwen_capture_start(generation);
+    return qwen_session_allows_business();
+}
+#endif
+
+/**
  * @brief 记录 SDK 数据已撤销，并在非受控清理阶段请求结束会话。
  */
 static void qwen_handle_data_deinit(void)
@@ -2848,24 +3493,30 @@ static void qwen_handle_data_deinit(void)
 /**
  * @brief 在上下文锁内核对准入和阶段，推进 MMI 语音、文本与 TTS 事件。
  * @param[in] event SDK MMI 事件编号。
- * @param[in] param 随事件提供的借用参数，文本类按零结尾字符解释。
+ * @param[in] param 随事件借用的载荷，文本按零结尾字符串读取，ERROR 单独按错误结构处理。
  * @return 固定返回 UTIL_SUCCESS，包括被过滤的旧事件。
  * @note 清理和致命状态过滤普通业务事件；告别隔离 ASR、LLM。TTS_END 只标记云端流结束，本地排空由音频代次事件确认。
  */
 static int32_t qwen_on_mmi_event(uint32_t event, void *param)
 {
     const char *text;
+    const char *milestone = NULL;
+    uint32_t event_generation;
 
     /* 这些可选通知的载荷仅在回调期间借用，产品无消费者。 */
     if (event == C_MMI_EVENT_STATE_CHANGE || event == C_MMI_EVENT_LATENCY ||
         event == C_MMI_EVENT_WORD_TIMESTAMP) return UTIL_SUCCESS;
     text = (const char *)param;
     qwen_ctx_lock();
+    spin_lock(&s_qwen_session_lock);
+    event_generation = s_session.generation;
     if (s_session.fatal ||
         (s_qwen_ctx.cleanup_active && event != C_MMI_EVENT_DATA_DEINIT)) {
+        spin_unlock(&s_qwen_session_lock);
         qwen_ctx_unlock();
         return UTIL_SUCCESS;
     }
+    spin_unlock(&s_qwen_session_lock);
     if (event != C_MMI_EVENT_USER_CONFIG && event != C_MMI_EVENT_DATA_INIT &&
         event != C_MMI_EVENT_DATA_DEINIT && !qwen_session_allows_business()) {
         qwen_ctx_unlock();
@@ -2875,7 +3526,19 @@ static int32_t qwen_on_mmi_event(uint32_t event, void *param)
         qwen_mark_activity();
     }
     qwen_log_dispatch_event(QWEN_DISPATCH_EVT_MMI, event);
-    LOGI(TAG, "mmi event=%s(%u)", qwen_mmi_event_name(event), (unsigned)event);
+    /* 使用本次通知刚采集的活动时刻；T16 标记 SDK 通知，实际送播由音频任务记录。 */
+    if (event == C_MMI_EVENT_SPEECH_PREPARE) milestone = "T10";
+    else if (event == C_MMI_EVENT_SPEECH_START) milestone = "T11";
+    else if (event == C_MMI_EVENT_ASR_COMPLETE) milestone = "T15";
+    else if (event == C_MMI_EVENT_TTS_START) milestone = "T16";
+    if (milestone != NULL) {
+        LOGI(TAG, "mmi event=%s(%u) %s gen=%u t_ms=%u round_before=%u",
+             qwen_mmi_event_name(event), (unsigned)event, milestone,
+             (unsigned)qwen_session_generation(), (unsigned)s_qwen_ctx.last_activity_ms,
+             (unsigned)s_qwen_ctx.dialog_round_id);
+    } else {
+        LOGI(TAG, "mmi event=%s(%u)", qwen_mmi_event_name(event), (unsigned)event);
+    }
 
 #if D_FEATURE_AI_ALARM
     if (event == C_MMI_EVENT_ASR_START)
@@ -2890,8 +3553,7 @@ static int32_t qwen_on_mmi_event(uint32_t event, void *param)
 
     switch (event) {
     case C_MMI_EVENT_ERROR:
-        /* 现有工作任务负责清理，不留存错误对象或云端正文。 */
-        LOGE(TAG, "SDK error event");
+        qwen_log_mmi_error(param, event_generation, s_qwen_ctx.dialog_round_id);
         qwen_request_cleanup("sdk_error", 0U);
         break;
     case C_MMI_EVENT_USER_CONFIG:
@@ -2924,7 +3586,9 @@ static int32_t qwen_on_mmi_event(uint32_t event, void *param)
         if (s_qwen_ctx.is_idle_goodbye_pending != 0U) {
             s_qwen_ctx.is_text_request_ready = 0U;
             s_qwen_ctx.ready_cue_pending = 0U;
+#if D_QWEN_CLOUD_GREETING_ENABLE
             s_qwen_ctx.ready_cue_sent = 1U;
+#endif
             LOGI(TAG, "idle goodbye speech prepare ignored: state=%s phase=%s round=%u",
                  qwen_state_name(s_qwen_ctx.state),
                  qwen_dialog_phase_name(s_qwen_ctx.dialog_phase),
@@ -2941,6 +3605,7 @@ static int32_t qwen_on_mmi_event(uint32_t event, void *param)
                  (unsigned)s_qwen_ctx.dialog_round_id,
                  (unsigned)s_qwen_ctx.is_text_request_ready);
         }
+#if D_QWEN_CLOUD_GREETING_ENABLE
         if ((s_qwen_ctx.ready_cue_sent == 0U) && (s_qwen_ctx.ready_cue_pending == 0U) &&
             (s_qwen_ctx.is_ptt_key_down == 0U)) {
 #if (D_QWEN_DIALOG_MODE == D_QWEN_DIALOG_MODE_DUPLEX)
@@ -2955,6 +3620,7 @@ static int32_t qwen_on_mmi_event(uint32_t event, void *param)
             }
 #endif
         }
+#endif
 #if (D_QWEN_DIALOG_MODE == D_QWEN_DIALOG_MODE_PUSH2TALK)
         if (s_qwen_ctx.is_ptt_start_pending != 0U) {
             qwen_schedule_work("speech_prepare_ptt");
@@ -2976,7 +3642,7 @@ static int32_t qwen_on_mmi_event(uint32_t event, void *param)
         }
         break;
     case C_MMI_EVENT_SPEECH_START:
-#if (D_QWEN_DIALOG_MODE == D_QWEN_DIALOG_MODE_DUPLEX)
+#if D_QWEN_CLOUD_GREETING_ENABLE && (D_QWEN_DIALOG_MODE == D_QWEN_DIALOG_MODE_DUPLEX)
         if ((s_qwen_ctx.is_idle_goodbye_pending == 0U) &&
             (s_qwen_ctx.ready_cue_pending != 0U) &&
             (s_qwen_ctx.ready_cue_sent == 0U)) {
@@ -2993,7 +3659,7 @@ static int32_t qwen_on_mmi_event(uint32_t event, void *param)
 #if (D_QWEN_DIALOG_MODE == D_QWEN_DIALOG_MODE_DUPLEX)
         if (s_qwen_ctx.dialog_phase == QWEN_DIALOG_PHASE_WAIT_TTS) {
             s_qwen_ctx.is_speech_active = 1U;
-            qwen_audio_start_recorder();
+            qwen_capture_start(event_generation);
             LOGI(TAG, "speech start keep tts wait");
             break;
         }
@@ -3002,7 +3668,7 @@ static int32_t qwen_on_mmi_event(uint32_t event, void *param)
         }
 #endif
         s_qwen_ctx.is_speech_active = 1U;
-#if (D_QWEN_DIALOG_MODE == D_QWEN_DIALOG_MODE_DUPLEX)
+#if D_QWEN_CLOUD_GREETING_ENABLE && (D_QWEN_DIALOG_MODE == D_QWEN_DIALOG_MODE_DUPLEX)
         if ((s_qwen_ctx.ready_cue_pending == 0U) || (s_qwen_ctx.ready_cue_sent != 0U)) {
             s_qwen_ctx.is_text_request_ready = 0U;
         }
@@ -3011,16 +3677,30 @@ static int32_t qwen_on_mmi_event(uint32_t event, void *param)
 #endif
         qwen_set_dialog_phase(QWEN_DIALOG_PHASE_LISTENING, "mmi_speech_start");
         qwen_set_state(QWEN_STATE_LISTENING);
-        qwen_audio_start_recorder();
+        qwen_capture_start(event_generation);
         break;
-    case C_MMI_EVENT_ASR_START:
+    case C_MMI_EVENT_ASR_START: {
         if (qwen_idle_goodbye_ignore_asr(event) != 0U) {
             break;
         }
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+        /* 只有当前代已开始上行的识别才可解除重问提示。 */
+        spin_lock(&s_qwen_session_lock);
+        const qwen_state_e state = s_qwen_ctx.state;
+        const uint8_t has_repeat = s_session.generation == event_generation &&
+            s_session.capture_ready && s_session.capture_repeat;
+        if (has_repeat) {
+            s_session.capture_repeat = 0U;
+            s_session.revision++;
+        }
+        spin_unlock(&s_qwen_session_lock);
+        if (has_repeat) d_event_post(EVT_QWEN_STATE_CHANGED, &state, sizeof(state));
+#endif
 #if (D_QWEN_DIALOG_MODE == D_QWEN_DIALOG_MODE_DUPLEX)
         qwen_audio_stop_player();
 #endif
         break;
+    }
     case C_MMI_EVENT_HEARTBEAT:
         break;
     case C_MMI_EVENT_ASR_INCOMPLETE:
@@ -3409,6 +4089,10 @@ static d_err_t qwen_service_init_audio(void)
     d_err_t result;
     /* 任务创建前绑定，包括没有产品音乐同行的配置。 */
     qwen_audio_bind_admission(qwen_audio_peer_admitted);
+    qwen_audio_bind_capture(qwen_capture_current, qwen_capture_complete);
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    qwen_audio_bind_preroll(qwen_capture_handoff_step, qwen_capture_advance);
+#endif
     if (qwen_audio_init() != D_OK) {
         return D_ERR_IO;
     }
@@ -3804,13 +4488,16 @@ static void qwen_cancel_audio_admission(uint32_t generation)
  * @brief 与维护同锁核对可选检测代次，受理会话并申请产品音频占用。
  * @param[in] expected_generation 可空；非空要求仍匹配检测时会话代次。
  * @return 受理返回 D_OK；服务、代次或运行资格未就绪及占用冲突返回对应错误。
- * @note 产品 begin 非阻塞；其返回前后再次核对仍请求同代次，失败只释放并取消本次代次。
+ * @note 同行 begin 前后核对代次。仅已注册待机取票的紧邻小乐意图可以把交接移给录音任务。
+ *       显式入口不写前台位，服务任务在连接交接时取得占用。
  */
 static d_err_t qwen_session_start_checked(const uint32_t *expected_generation)
 {
     d_err_t result;
-#if D_PRODUCT_MUSIC_ENABLE
+    uint32_t previous_generation;
     uint32_t accepted_generation;
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+    uint32_t wake_ticket = 0U;
 #endif
 
     if (!s_qwen_ctx.service_ready) return D_ERR_NOT_READY;
@@ -3836,9 +4523,32 @@ static d_err_t qwen_session_start_checked(const uint32_t *expected_generation)
 #if D_LOCAL_PROMPT_ENABLE
     if (s_alarm_hold_token) { spin_unlock(&s_qwen_session_lock); return D_ERR_BUSY; }
 #endif
+    previous_generation = s_session.generation;
     result = qwen_session_policy_start(&s_session);
-#if D_PRODUCT_MUSIC_ENABLE
     accepted_generation = s_session.generation;
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+    if (result == D_OK && accepted_generation != previous_generation && expected_generation) {
+        if (++s_wake.ticket == 0U) ++s_wake.ticket;
+        wake_ticket = s_wake.ticket;
+        s_wake.created_ms = timer_get_ms();
+        s_wake.phase = QWEN_WAKE_RESERVING;
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+        /* 仅在受理点读取在途资格。同行返回前，DATA_INIT 和 HTTPS 均可能先完成。 */
+        s_wake.generation = accepted_generation;
+        s_wake.intent = s_session.intent_id;
+        s_wake.is_fast = s_wake.standby_auth_active &&
+            previous_generation == s_wake.standby_generation &&
+            accepted_generation == s_wake.standby_generation + 1U &&
+            s_wake.intent == s_wake.standby_intent + 1U &&
+            !s_qwen_ctx.cleanup_active && !s_qwen_ctx.worker_exit && !s_session.cleanup_failed;
+        s_wake.is_peer_ready = 0U;
+        s_wake.stop_ticket = 0U;
+#endif
+    } else if (result == D_OK && accepted_generation != previous_generation &&
+               (s_wake.phase == QWEN_WAKE_RESERVING || s_wake.phase == QWEN_WAKE_PENDING)) {
+        /* 新显式意图不继承上次取消时尚未提交的反馈。 */
+        s_wake.phase = QWEN_WAKE_IDLE;
+    }
 #endif
 #if D_FEATURE_OTA
     if (result == D_OK && s_maintenance_suspended_auto) {
@@ -3859,23 +4569,62 @@ static d_err_t qwen_session_start_checked(const uint32_t *expected_generation)
             uint8_t still_requested;
             spin_lock(&s_qwen_session_lock);
             still_requested = s_session.requested && s_session.generation == accepted_generation;
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+            still_requested = still_requested && !s_session.cleanup_pending && !s_qwen_ctx.cleanup_active;
+            if (still_requested) s_wake.handoff_calls++;
+#endif
             if (still_requested) s_audio_peer_generation = accepted_generation;
             spin_unlock(&s_qwen_session_lock);
-            if (!still_requested) return D_ERR_BUSY;
-            result = s_audio_peer->begin(accepted_generation);
-            spin_lock(&s_qwen_session_lock);
-            still_requested = s_session.requested && s_session.generation == accepted_generation;
-            spin_unlock(&s_qwen_session_lock);
-            if (result != D_OK || !still_requested) {
-                s_audio_peer->release(accepted_generation);
-                qwen_cancel_audio_admission(accepted_generation);
-                return result != D_OK ? result : D_ERR_BUSY;
+            if (still_requested) {
+                result = s_audio_peer->begin(accepted_generation);
+                spin_lock(&s_qwen_session_lock);
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+                s_wake.handoff_calls--;
+#endif
+                still_requested = s_session.requested && s_session.generation == accepted_generation;
+                spin_unlock(&s_qwen_session_lock);
+                if (result != D_OK || !still_requested) {
+                    s_audio_peer->release(accepted_generation);
+                    qwen_cancel_audio_admission(accepted_generation);
+                }
             }
+            if (!still_requested && result == D_OK) result = D_ERR_BUSY;
         }
 #endif
-#if D_LOCAL_PROMPT_ENABLE
-        d_local_prompt_foreground_begin();
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+        if (wake_ticket) {
+            uint8_t resume = 0U;
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+            uint8_t is_fast_owner = 0U;
 #endif
+            /* 所有同行出口在此结算。仅原票据仍有效时，让保留的意图重新申请当前代次。 */
+            spin_lock(&s_qwen_session_lock);
+            if (s_wake.ticket == wake_ticket && s_wake.phase == QWEN_WAKE_RESERVING) {
+                resume = s_session.requested;
+                s_wake.phase = resume ? QWEN_WAKE_PENDING : QWEN_WAKE_IDLE;
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+                is_fast_owner = result == D_OK && s_wake.is_fast && s_wake.intent == s_session.intent_id &&
+                    accepted_generation == s_session.generation && qwen_session_policy_allows(&s_session) &&
+                    !s_qwen_ctx.cleanup_active && !s_qwen_ctx.worker_exit;
+                if (is_fast_owner) s_wake.phase = QWEN_WAKE_HANDOFF;
+#endif
+            }
+            spin_unlock(&s_qwen_session_lock);
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+            if (is_fast_owner) qwen_capture_request(accepted_generation, 1U);
+#endif
+            if (resume && result != D_OK) qwen_schedule_work("wakeup_recheck");
+        }
+#endif
+        if (result != D_OK) return result;
+        /* 已受理请求重复进入也会返回 D_OK，只有新代次具有启动基线。 */
+        if (accepted_generation != previous_generation) {
+#ifdef LOGI
+            LOGI(TAG, "T3 accepted src=%s gen=%u t_ms=%u prev_gen=%u",
+                 expected_generation ? "xiaole" : "explicit", (unsigned)accepted_generation,
+                 (unsigned)timer_get_ms(), (unsigned)previous_generation);
+#endif
+        }
         qwen_schedule_work("session_start");
     }
     return result;
@@ -3942,6 +4691,9 @@ d_err_t qwen_service_session_stop(void)
 {
     d_err_t result;
     uint8_t should_wake = 0U;
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+    uint32_t ticket = 0U;
+#endif
 
     if (!s_qwen_ctx.service_ready) return D_ERR_NOT_READY;
     spin_lock(&s_qwen_session_lock);
@@ -3949,8 +4701,14 @@ d_err_t qwen_service_session_stop(void)
     if (result == D_OK && s_session.cleanup_pending) {
         s_qwen_ctx.cleanup_retry = 1U;
         should_wake = 1U;
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+        if (s_wake.phase == QWEN_WAKE_ACTIVE) ticket = s_wake.ticket;
+#endif
     }
     spin_unlock(&s_qwen_session_lock);
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_FEATURE_XIAOLE_WAKEUP
+    if (ticket) (void)d_local_prompt_wakeup_close(ticket, 1U, 0U);
+#endif
     if (should_wake) qwen_schedule_work("session_stop");
     return result;
 }
@@ -3969,6 +4727,9 @@ d_err_t qwen_service_get_snapshot(qwen_service_snapshot_t *snapshot)
     }
     qwen_session_policy_snapshot(&s_session, &snapshot->session);
     snapshot->state = s_qwen_ctx.state;
+    snapshot->capture_ready = s_session.capture_ready;
+    snapshot->capture_buffering = s_session.capture_phase == QWEN_CAPTURE_BUFFERING;
+    snapshot->capture_repeat = s_session.capture_repeat;
 #if D_LOCAL_PROMPT_ENABLE
     if (s_alarm_hold_token) snapshot->session.can_start = 0U;
 #endif
@@ -4345,11 +5106,13 @@ static d_err_t qwen_service_interrupt_by_click(uint8_t key_type, uint8_t key_act
          (unsigned)key_value,
          qwen_state_name(s_qwen_ctx.state),
          qwen_dialog_phase_name(s_qwen_ctx.dialog_phase));
+#if D_QWEN_CLOUD_GREETING_ENABLE
     if (s_qwen_ctx.ready_cue_pending != 0U) {
         s_qwen_ctx.ready_cue_pending = 0U;
         s_qwen_ctx.ready_cue_sent = 1U;
         LOGI(TAG, "ready cue canceled by click");
     }
+#endif
     if ((qwen_dialog_phase_is_active() == 0U) &&
         (s_qwen_ctx.is_speech_active == 0U) &&
         (s_qwen_ctx.state == QWEN_STATE_READY)) {
@@ -4462,11 +5225,13 @@ static int qwen_ptt_handler(uint8_t key_value, uint8_t key_action, void *user_da
     }
 
     if ((key_action == KEY_EVENT_LONG) || (key_action == KEY_EVENT_HOLD)) {
+#if D_QWEN_CLOUD_GREETING_ENABLE
         if (s_qwen_ctx.ready_cue_pending != 0U) {
             s_qwen_ctx.ready_cue_pending = 0U;
             s_qwen_ctx.ready_cue_sent = 1U;
             LOGI(TAG, "ready cue canceled by key down");
         }
+#endif
         if (s_qwen_ctx.is_ptt_key_down != 0U) {
             return 1;
         }

@@ -39,6 +39,21 @@ d_err_t xiaole_wakeup_start(uint32_t generation);
  */
 d_err_t xiaole_wakeup_stop(void);
 /**
+ * @brief 封闭后续监听启动，提交或加入唯一的非阻塞停止事务。
+ * @param[out] ticket 成功时返回非零停止编号，失败时为零。
+ * @return D_OK 表示已提交；D_ERR_BUSY 表示有投递在途，稍后重试；队满返回 D_ERR_FULL。
+ * @note 先前的 START 投递必须先结束。队满或超时保留停止占用，后续调用加入原编号。
+ */
+d_err_t xiaole_wakeup_stop_begin(uint32_t *ticket);
+/**
+ * @brief 核对并一次性消费指定停止事务的完成结果。
+ * @param[in] ticket 非阻塞停止入口返回的编号。
+ * @param[out] ready 仅编码器及算法均已释放时为 1。
+ * @return D_OK 且未就绪表示继续轮询，旧编号返回 D_ERR_NOT_FOUND，停止失败返回底层错误。
+ * @note 交接执行者撤销后由生命周期任务接管。已消费的编号不能再次解除占用。
+ */
+d_err_t xiaole_wakeup_stop_poll(uint32_t ticket, uint8_t *ready);
+/**
  * @brief 后台提交或加入唯一停止请求，并等待完成确认。
  * @param[in] timeout_ms 已初始化时要求非零的等待毫秒数。
  * @return 未初始化或停止成功返回 D_OK；零期限、投递失败、STOP 失败或超时返回对应错误。
@@ -46,9 +61,9 @@ d_err_t xiaole_wakeup_stop(void);
  */
 d_err_t xiaole_wakeup_stop_wait(uint32_t timeout_ms);
 /**
- * @brief 读取监听是否处于 STARTING 或 LISTENING。
- * @return 这两个阶段返回 1；STOPPING 或 STOPPED 返回 0。
- * @note 0 不证明停止清理已完成，仍应以 stop_wait 确认。
+ * @brief 读取监听任务是否正在启动或监听且编码器未报错。
+ * @return 健康启动或监听返回 1；锁存编码器故障、停止中或已停止返回 0。
+ * @note 故障在工作任务内收尾。交接麦克风仍须通过匹配的停止票据或 stop_wait 确认。
  */
 int xiaole_wakeup_is_running(void);
 

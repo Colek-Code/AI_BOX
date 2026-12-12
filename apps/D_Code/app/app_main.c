@@ -376,10 +376,11 @@ static int d_app_device_event_handler(struct device_event *dev)
  */
 static int d_app_sync_crypto_time_from_sdk(void)
 {
+	const int64_t minimum_utc = 1704067200LL; /* 2024-01-01 UTC，拒绝未校准的启动时钟。 */
 	int64_t epoch_sec;
 	if (ntp_client_get_time_status() != 1U) return -1;
 	epoch_sec = (int64_t)time(NULL);
-	if (epoch_sec < 1704067200LL || epoch_sec > INT32_MAX) return -1;
+	if (epoch_sec < minimum_utc || epoch_sec > INT32_MAX) return -1;
 	d_crypto_set_ntp_time((unsigned long long)epoch_sec);
 	return 0;
 }

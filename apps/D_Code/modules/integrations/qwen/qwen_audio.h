@@ -57,12 +57,54 @@ void qwen_audio_prepare_player(void);
  */
 d_err_t qwen_audio_prepare_recorder(void);
 /**
- * @brief 非阻塞投递开始向 SDK 送录音数据的命令。
+ * @brief 在创建任务前绑定服务的采集票据校验与完成回调。
+ * @param[in] current 返回非零表示票据仍属于当前会话。
+ * @param[in] complete 非零票据报告启动结果，返回非零表示仍可喂数；零票据同步撤销采集。
+ * @note 回调在录音任务或停止请求方执行，只更新状态与发通知，禁止等待音频任务。
  */
-void qwen_audio_start_recorder(void);
+void qwen_audio_bind_capture(uint8_t (*current)(uint32_t), uint8_t (*complete)(uint32_t, d_err_t));
+
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+/** 从硬件确认开麦开始的预录上限，和 50 帧字节上限取先到者。 */
+#define QWEN_AUDIO_PREROLL_MS 3000U
+
+/** 录音任务与会话所有者在同一采集票据上结算预录和正式上行。 */
+typedef enum {
+    QWEN_PREROLL_ABORT,  /**< 票据失效或窗口已满，停止并丢弃旧语音。 */
+    QWEN_PREROLL_BUFFER, /**< 仅在本地有界缓存。 */
+    QWEN_PREROLL_FEED    /**< SPEECH_START 已准入，允许按顺序上行。 */
+} qwen_preroll_action_e;
+
+/**
+ * @brief 任务创建前绑定预录准入和硬件就绪确认。
+ * @param[in] handoff_step 每拍按采集票据推进一次本地交接，D_OK 输出 T7 时刻，只有 D_ERR_BUSY 允许再等一拍。
+ * @param[in] advance 用票据、到期标记和开麦时刻核对上行意图与预录期限。
+ * @note 仅录音任务调用。回调可异步请求短音和停麦，不等待网络或硬件。超时、资格撤销和底层失败均终止本票。
+ */
+void qwen_audio_bind_preroll(d_err_t (*handoff_step)(uint32_t, uint32_t *),
+                             qwen_preroll_action_e (*advance)(uint32_t, uint8_t, uint32_t));
+
+/**
+ * @brief 投递带票据的离线唤醒预录意图。
+ * @param[in] ticket 当前会话唯一的非零采集票据。
+ * @return D_OK 仅表示已入队，其余返回票据、初始化或队列错误。
+ */
+d_err_t qwen_audio_arm_recorder(uint32_t ticket);
+#endif
+
+/** 录音队列低四位为命令，其余位携带不可变的启动票据。 */
+#define QWEN_AUDIO_CAPTURE_TICKET_MAX (UINT32_MAX >> 4U)
+
+/**
+ * @brief 非阻塞投递带票据的录音启动命令。
+ * @param[in] ticket 服务分配的非零启动票据，最大为 QWEN_AUDIO_CAPTURE_TICKET_MAX。
+ * @return D_OK 仅表示入队，未初始化、非法票据或满队列立即返回对应错误。
+ * @note 录音任务确认硬件打开并进入 FEEDING 后才回报成功。受检停止期间的启动命令不能重新开麦。
+ */
+d_err_t qwen_audio_start_recorder(uint32_t ticket);
 /**
  * @brief 先禁止继续喂 SDK，再投递录音停止意图。
- * @note 不等待共享编码器关闭完成。
+ * @note 普通上行切换沿用轻量停止。唤醒预录已提交打开时，录音任务清空本地语音并保留受检停止义务。
  */
 void qwen_audio_stop_recorder(void);
 /**
@@ -86,7 +128,9 @@ void qwen_audio_stop_all(void);
  * @brief 排空两个 Qwen 生产队列，再等待共享音频 FIFO 屏障和实际 STOP。
  * @param[in] timeout_ms 两层队列与实际停止共用的非零毫秒总期限。
  * @return 成功或未初始化返回 D_OK；零期限、队列满、SDK STOP 错误或超时返回对应错误。
- * @note 仅 Qwen 后台生命周期线程调用，不在 LVGL 或音频所有者任务等待。失败保留停止票据，超时保留下层屏障；重试加入原请求，成功才可交出音频占用。
+ * @note 仅 Qwen 后台生命周期线程调用。录音生产者确认后禁止重投普通 STOP；打开视图清零不能替代共享停止成功。
+ *       超时或失败保留票据。共享停止成功后按原序号排入释放命令，队满只需重投该确认。
+ *       D_OK 允许随后提交新采集，录音任务先消费匹配的释放命令，才可按队列顺序重新开麦。
  */
 d_err_t qwen_audio_stop_all_wait(uint32_t timeout_ms);
 /**

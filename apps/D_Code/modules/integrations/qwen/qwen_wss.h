@@ -11,6 +11,9 @@
 #include "framework/d_error.h"
 #include <stdint.h>
 
+/** 仅在本次 Upgrade 收到完整且首行明确为 HTTP 401 时返回，服务层负责回退预算。 */
+#define QWEN_WSS_ERR_UNAUTHORIZED ((d_err_t)-401)
+
 typedef void (*qwen_wss_disconnect_callback_t)(uint32_t generation);
 
 /**
@@ -22,7 +25,7 @@ void qwen_wss_set_disconnect_callback(qwen_wss_disconnect_callback_t callback);
 
 /**
  * @brief 使用已认证的 SDK WSS 参数建立 TLS、Upgrade 与双收发线程。
- * @return 成功或已连接返回 D_OK；参数未就绪、端口、同步、握手或任务创建失败返回对应错误。
+ * @return 成功或已连接返回 D_OK；明确 401 返回 QWEN_WSS_ERR_UNAUTHORIZED，其余错误保持原分类。
  * @note 由生命周期工作任务串行调用；包含同步握手和等待。连接成功不表示会话业务已进入 ACTIVE。
  */
 d_err_t qwen_wss_connect(void);

@@ -15,9 +15,34 @@ typedef enum {
     QWEN_SESSION_ERROR,
 } qwen_session_phase_e;
 
+/** 一次成功取票仅准许一次 Upgrade，各阶段由会话锁串行保护。 */
+typedef enum {
+    QWEN_TOKEN_EMPTY = 0,     /**< 当前 SDK 实例没有可交接的票据。 */
+    QWEN_TOKEN_STANDBY_READY, /**< 待机取票完成，尚未分配给会话。 */
+    QWEN_TOKEN_CLAIMED,       /**< 当前启动已领取，仍需在握手前复核。 */
+    QWEN_TOKEN_CONSUMED       /**< 已授权一次握手，失败也不能再次消费。 */
+} qwen_token_phase_e;
+
+/** 服务层记录采集意图与录音任务确认，硬件开关由录音任务独占。 */
+typedef enum {
+    QWEN_CAPTURE_IDLE = 0,
+    QWEN_CAPTURE_ARMED,      /**< 已申请预录，尚未确认麦克风。 */
+    QWEN_CAPTURE_BUFFERING,  /**< 硬件已打开，仅在内存中保留语音。 */
+    QWEN_CAPTURE_STARTING,   /**< 普通启动已投递，等待录音任务确认。 */
+    QWEN_CAPTURE_FEEDING,    /**< 录音任务已允许上行。 */
+    QWEN_CAPTURE_STOPPING    /**< 预录超时，等待生命周期任务确认共享音频已释放。 */
+} qwen_capture_phase_e;
+
 typedef struct {
     uint32_t generation;
     uint32_t revision;
+    uint32_t intent_id;          /**< 新启动递增，保留意图的清理不改变编号。 */
+    uint32_t token_generation;   /**< 领取票据时绑定的会话代次。 */
+    uint32_t token_intent;       /**< 握手所属的初始启动意图，跨清理代次隔离迟到的拒绝。 */
+    uint8_t token_fetch_blocked;      /**< 回退取票已签发或握手失败，直到连接成功或新意图前禁止再次取票。 */
+    uint8_t token_phase;         /**< qwen_token_phase_e，独立于已连接事实。 */
+    uint8_t token_reused;        /**< 当前握手使用待机票据，只有它的 401 可以回退。 */
+    uint8_t auth_fallback_used;  /**< 当前启动意图已消耗唯一一次鉴权回退。 */
     uint8_t initialized;
     uint8_t wifi_ready;
     uint8_t runtime_allowed;
@@ -30,6 +55,11 @@ typedef struct {
     uint8_t automatic;
     d_err_t start_error;
     d_err_t cleanup_error;
+    uint32_t capture_ticket; /**< 本次采集意图的启动票据，零表示已撤销。 */
+    uint8_t capture_ready;   /**< 录音任务已确认当前票据进入喂数阶段。 */
+    uint8_t capture_phase;   /**< 当前票据的 qwen_capture_phase_e 阶段。 */
+    uint8_t capture_feed_requested; /**< 同票据已收到正式上行请求。 */
+    uint8_t capture_repeat;  /**< 预录超时或换票丢弃语音，提示用户再问一次。 */
 } qwen_session_policy_t;
 
 typedef struct {

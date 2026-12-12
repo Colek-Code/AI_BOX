@@ -204,4 +204,14 @@ void d_event_publish(d_event_id_t id, const void *data, uint16_t data_len);
  */
 void d_event_post(d_event_id_t id, const void *data, uint16_t data_len);
 
+/**
+ * @brief 以与 d_event_post 相同的浅拷贝和队列语义尝试投递。
+ * @param[in] id 事件编号。
+ * @param[in] data 待拷贝载荷，NULL 表示无载荷。
+ * @param[in] data_len 拷贝长度上限为 D_EVENT_DATA_MAX。
+ * @return D_OK 表示已入队；D_ERR_FULL、D_ERR_INVALID_ARG 或 D_ERR_NOT_READY 表示未入队。
+ * @note 返回值只确认入队。是否重试及旧代次是否失效由生产者决定。
+ */
+d_err_t d_event_try_post(d_event_id_t id, const void *data, uint16_t data_len);
+
 #endif /* D_EVENT_BUS_H */

@@ -2,6 +2,9 @@
 #include "config/app_config.h"
 #if D_LOCAL_PROMPT_ENABLE
 #include "d_local_prompt_decoder.h"
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+#include "framework/d_log.h"
+#endif
 #include "server/server_core.h"
 #include "server/audio_server.h"
 #include "system/includes.h"
@@ -10,12 +13,18 @@
 static const int16_t s_prompt_pcm[] = {
 #include "d_local_prompt_pcm.inc"
 };
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+static const int16_t s_wakeup_pcm[] = {
+#include "d_local_prompt_wakeup_pcm.inc"
+};
+#endif
 static struct {
     struct server *server;
     uint32_t generation;
     uint32_t offset;
     uint32_t length;
     uint8_t repeating;
+    uint8_t wakeup;
     uint8_t finished;
     uint8_t opened;
     d_err_t result;
@@ -34,6 +43,13 @@ static int d_local_prompt_read(void *file, void *buffer, u32 size)
     uint32_t copied = 0U;
     (void)file;
     if (size > available) size = available;
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+    if (s_decoder.wakeup) {
+        memcpy(buffer, (const uint8_t *)s_wakeup_pcm + s_decoder.offset, size);
+        s_decoder.offset += size;
+        return (int)size;
+    }
+#endif
     while (copied < size) {
         uint32_t phase = s_decoder.repeating ? s_decoder.offset % 32000U : s_decoder.offset;
         uint32_t span = phase < sizeof(s_prompt_pcm) ? sizeof(s_prompt_pcm) - phase : 32000U - phase;
@@ -87,12 +103,18 @@ static const struct audio_vfs_ops s_prompt_vfs = {
  * @param[in] context 注册时编码到指针中的播放代次。
  * @param[in] argc 事件参数数量。
  * @param[in] argv 事件参数数组，首项为事件编号。
- * @note 仅置完成和错误状态，不在事件回调中关闭解码服务。
+ * @note 在提示音任务记录首次 END/ERR 的观察时刻，由工作循环受检关闭服务。
  */
 static void d_local_prompt_event(void *context, int argc, int *argv)
 {
     if (argc < 1 || argv == NULL || (uint32_t)(uintptr_t)context != s_decoder.generation) return;
     if (argv[0] == AUDIO_SERVER_EVENT_END || argv[0] == AUDIO_SERVER_EVENT_ERR) {
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+        if (s_decoder.wakeup && !s_decoder.finished) {
+            LOGI("PROMPT", "T6 decoder_end gen=%u t_ms=%u event=%d", (unsigned)s_decoder.generation,
+                 (unsigned)timer_get_ms(), argv[0]);
+        }
+#endif
         s_decoder.finished = 1U;
         if (argv[0] == AUDIO_SERVER_EVENT_ERR) s_decoder.result = D_ERR_IO;
     }
@@ -125,7 +147,7 @@ d_err_t d_local_prompt_decoder_stop(void)
 /**
  * @brief 配置虚拟 PCM 并在启动前重新核实准入；完整合同见 d_local_prompt_decoder.h。
  */
-d_err_t d_local_prompt_decoder_start_checked(uint32_t generation, uint8_t volume, uint8_t repeating,
+d_err_t d_local_prompt_decoder_start_checked(uint32_t generation, uint8_t volume, uint8_t pattern,
     d_err_t (*permit_start)(uint32_t generation))
 {
     union audio_req request = {0};
@@ -137,9 +159,13 @@ d_err_t d_local_prompt_decoder_start_checked(uint32_t generation, uint8_t volume
     if (s_decoder.server == NULL) return D_ERR_NO_MEMORY;
     s_decoder.generation = generation;
     s_decoder.offset = 0U;
-    s_decoder.repeating = repeating;
+    s_decoder.repeating = pattern == D_PROMPT_PCM_REPEAT;
     /* 这里只扩大虚拟 PCM 长度，不分配五分钟的采样缓冲区。 */
-    s_decoder.length = repeating ? 8000U * 2U * 300U : sizeof(s_prompt_pcm);
+    s_decoder.length = s_decoder.repeating ? 8000U * 2U * 300U : sizeof(s_prompt_pcm);
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+    s_decoder.wakeup = pattern == D_PROMPT_PCM_WAKEUP;
+    if (s_decoder.wakeup) s_decoder.length = sizeof(s_wakeup_pcm);
+#endif
     s_decoder.finished = 0U;
     s_decoder.result = D_OK;
     server_register_event_handler_to_task(s_decoder.server, (void *)(uintptr_t)generation,
@@ -147,7 +173,7 @@ d_err_t d_local_prompt_decoder_start_checked(uint32_t generation, uint8_t volume
     request.dec.cmd = AUDIO_DEC_OPEN;
     request.dec.volume = volume;
     request.dec.channel = 1U;
-    request.dec.sample_rate = 8000U;
+    request.dec.sample_rate = s_decoder.wakeup ? 16000U : 8000U;
     request.dec.output_buf_len = 2048U;
     request.dec.dec_type = "pcm";
     request.dec.sample_source = "dac";

@@ -17,6 +17,18 @@ void qwen_session_policy_init(qwen_session_policy_t *policy, uint8_t automatic)
  */
 void qwen_session_policy_cleanup(qwen_session_policy_t *policy, uint8_t preserve)
 {
+    /* 与撤销会话意图共用同一临界区和版本更新，保留重连意图也须重新确认采集。 */
+    policy->token_phase = QWEN_TOKEN_EMPTY;
+    policy->token_reused = 0U;
+    policy->token_generation = 0U;
+    policy->token_intent = 0U;
+    if (!preserve || !policy->requested) policy->capture_repeat = 0U;
+    else if (policy->capture_phase == QWEN_CAPTURE_BUFFERING ||
+             policy->capture_phase == QWEN_CAPTURE_ARMED) policy->capture_repeat = 1U;
+    policy->capture_phase = QWEN_CAPTURE_IDLE;
+    policy->capture_feed_requested = 0U;
+    policy->capture_ticket = 0U;
+    policy->capture_ready = 0U;
     if (!preserve && policy->requested) {
         policy->requested = 0U;
         policy->generation++;
@@ -41,6 +53,10 @@ void qwen_session_policy_network(qwen_session_policy_t *policy, uint8_t ready)
     if (!ready) {
         qwen_session_policy_cleanup(policy, 0U);
     } else if (policy->automatic && !policy->fatal) {
+        policy->intent_id++;
+        policy->capture_repeat = 0U;
+        policy->token_fetch_blocked = 0U;
+        policy->auth_fallback_used = 0U;
         policy->requested = 1U;
         policy->generation++;
     }
@@ -67,6 +83,10 @@ d_err_t qwen_session_policy_start(qwen_session_policy_t *policy)
     if (policy->fatal) return D_ERR_IO;
     if (policy->cleanup_pending) return D_ERR_BUSY;
     if (policy->requested) return D_OK;
+    policy->intent_id++;
+    policy->capture_repeat = 0U;
+    policy->token_fetch_blocked = 0U;
+    policy->auth_fallback_used = 0U;
     policy->requested = 1U;
     policy->start_error = D_OK;
     policy->generation++;

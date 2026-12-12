@@ -34,7 +34,18 @@
 #define QWEN_AUDIO_CMD_STOP_RECORDER_ACK 9U
 #define QWEN_AUDIO_CMD_STOP_PLAYER_ACK 10U
 #define QWEN_AUDIO_CMD_START_CUE_PLAYER 11U
+#define QWEN_AUDIO_CMD_ARM_RECORDER 12U
+#define QWEN_AUDIO_CMD_RECORDER_RELEASE 13U
+#define QWEN_AUDIO_STOP_RETRY_MS 50U
+#define QWEN_AUDIO_STOP_CONFIRM_MS 200U
 #define QWEN_AUDIO_REC_CHUNK 1280U
+/* 共享编码器固定为 32 kbps、60 ms 单声道 CBR。上行帧长独立于播放器配置。 */
+#define QWEN_AUDIO_OPUS_FRAME 240U
+#define QWEN_AUDIO_PREROLL_LIMIT (50U * QWEN_AUDIO_OPUS_FRAME)
+#define QWEN_AUDIO_SEND_BUDGET 3U
+#define QWEN_AUDIO_WRITE_RETRY_LIMIT 32U
+#define QWEN_AUDIO_WRITE_TIMEOUT_MS 800U
+#define QWEN_AUDIO_ARM_WAIT_MS 2000U
 #define QWEN_AUDIO_REC_PREBUF_SIZE (32U * 1024U)
 #define QWEN_AUDIO_PLAYER_OUTPUT_BUF_SIZE (2U * 1024U)
 #define QWEN_AUDIO_PLAYER_PUMP_CHUNK (2U * 1024U)
@@ -86,6 +97,7 @@ typedef enum {
     QWEN_AUDIO_RECORDER_PREBUFFERING,
     QWEN_AUDIO_RECORDER_FEEDING,
     QWEN_AUDIO_RECORDER_STOPPING,
+    QWEN_AUDIO_RECORDER_ARMED,
 } qwen_audio_recorder_state_e;
 
 typedef struct {
@@ -93,12 +105,30 @@ typedef struct {
     uint8_t exit_req;
     qwen_audio_recorder_state_e recorder_state;
     volatile uint8_t recorder_stop_requested;
+    uint8_t stop_retry_pending;    /**< 仅录音任务推进，生产者确认后禁止再次投递普通停止。 */
+    uint32_t stop_started_ms;      /**< 首次请求停止的单调时刻，重投不重置总期限。 */
+    uint32_t stop_last_ms;         /**< 最近一次普通停止请求，防止调度迟到后密集补发。 */
+    uint32_t recorder_stop_ack;    /**< 录音任务封闭生产时取得的停止序号，零表示尚未封闭。 */
+    volatile uint32_t recorder_confirmed; /**< 生命周期任务发布的共享停止成功序号，通过录音队列交付。 */
     uint8_t player_running;
     uint8_t player_feed_enabled;
     uint8_t player_decoder_started;
     uint8_t player_stream_ended;
+    uint8_t player_end_notice_pending;
     uint8_t recorder_first_packet_logged;
     uint8_t recorder_capture_first_packet_logged;
+    uint32_t feeding_ticket;       /**< 录音任务独占，从预录预留或普通启动持有到停止。 */
+    uint32_t arm_ms;               /**< 开始等待提示音和麦克风交接的时刻。 */
+    uint32_t prebuffer_ms;         /**< 确认麦克风打开后开始计算三秒窗口。 */
+    uint32_t short_since_ms;       /**< 当前帧首次发生短写的时刻。 */
+    uint32_t short_writes;         /**< 本采集周期发生的短写次数。 */
+    uint32_t retry_writes;         /**< 实际重试调用次数，含最终完成的重试。 */
+    uint16_t opus_remaining;       /**< 暂存帧中尚未被 SDK 接收的字节数。 */
+    uint8_t short_count;           /**< 当前帧已发生的短写次数。 */
+    uint8_t preroll;               /**< 仅由有效唤醒命令设置，普通启动和 PTT 为零。 */
+    uint8_t history_pending;       /**< 首次进入正式上行后尚未完成历史帧汇总。 */
+    uint32_t recorder_cycle;       /**< 录音任务的采集周期编号，独立于会话和播放代次。 */
+    uint32_t recorder_prepare_ms;  /**< 本周期进入 PREPARING 的单调毫秒。 */
     uint8_t player_first_packet_logged;
     uint8_t player_cue_profile;
     uint8_t player_has_data;
@@ -139,6 +169,27 @@ typedef struct {
 
 static qwen_audio_context_t s_qwen_audio;
 static uint8_t (*s_audio_admitted)(void);
+static uint8_t (*s_capture_current)(uint32_t);
+static uint8_t (*s_capture_complete)(uint32_t, d_err_t);
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+static d_err_t (*s_handoff_step)(uint32_t, uint32_t *);
+static qwen_preroll_action_e (*s_preroll_advance)(uint32_t, uint8_t, uint32_t);
+
+/** @brief 启动录音任务前绑定非阻塞预录端口，完整合同见 qwen_audio.h。 */
+void qwen_audio_bind_preroll(d_err_t (*handoff_step)(uint32_t, uint32_t *),
+                             qwen_preroll_action_e (*advance)(uint32_t, uint8_t, uint32_t))
+{
+    s_handoff_step = handoff_step;
+    s_preroll_advance = advance;
+}
+#endif
+
+/** @brief 创建音频任务前绑定采集所有者，完整合同见 qwen_audio.h。 */
+void qwen_audio_bind_capture(uint8_t (*current)(uint32_t), uint8_t (*complete)(uint32_t, d_err_t))
+{
+    s_capture_current = current;
+    s_capture_complete = complete;
+}
 
 /**
  * @brief 初始化前绑定硬件准备时复核的非阻塞准入探针；完整合同见 qwen_audio.h。
@@ -155,7 +206,7 @@ static void qwen_audio_stop_player_inner(void);
 static d_err_t qwen_audio_start_player_inner(void);
 static d_err_t qwen_audio_prepare_recorder_inner(void);
 static void qwen_audio_stop_recorder_inner(void);
-static void qwen_audio_post_recorder_cmd(uint32_t cmd);
+static d_err_t qwen_audio_post_recorder_cmd(uint32_t cmd);
 static void qwen_audio_post_player_cmd(uint32_t cmd);
 static void qwen_audio_wait_player_idle(uint32_t wait_ticks);
 static d_err_t qwen_audio_wait_recorder_idle(uint32_t wait_ticks);
@@ -173,6 +224,8 @@ static const char *qwen_audio_recorder_state_name(qwen_audio_recorder_state_e re
     switch (recorder_state) {
     case QWEN_AUDIO_RECORDER_IDLE:
         return "IDLE";
+    case QWEN_AUDIO_RECORDER_ARMED:
+        return "ARMED";
     case QWEN_AUDIO_RECORDER_PREPARING:
         return "PREPARING";
     case QWEN_AUDIO_RECORDER_PREBUFFERING:
@@ -201,6 +254,16 @@ static void qwen_audio_set_recorder_state(qwen_audio_recorder_state_e recorder_s
 
     old_state = s_qwen_audio.recorder_state;
     s_qwen_audio.recorder_state = recorder_state;
+    if (recorder_state == QWEN_AUDIO_RECORDER_PREPARING) {
+        s_qwen_audio.recorder_cycle++;
+        s_qwen_audio.recorder_prepare_ms = (uint32_t)timer_get_ms();
+    } else if (recorder_state == QWEN_AUDIO_RECORDER_FEEDING) {
+        uint32_t now_ms = (uint32_t)timer_get_ms();
+        LOGI(TAG, "recorder started cache=%u T12 rec_gen=%u t_ms=%u prepare_to_feeding_ms=%u",
+             (unsigned)cbuf_get_data_size(&s_qwen_audio.recorder_pre_cbuf),
+             (unsigned)s_qwen_audio.recorder_cycle, (unsigned)now_ms,
+             (unsigned)(now_ms - s_qwen_audio.recorder_prepare_ms));
+    }
     LOGI(TAG, "recorder state %s -> %s reason=%s",
          qwen_audio_recorder_state_name(old_state),
          qwen_audio_recorder_state_name(recorder_state),
@@ -208,13 +271,23 @@ static void qwen_audio_set_recorder_state(qwen_audio_recorder_state_e recorder_s
 }
 
 /**
- * @brief 检查录音是否处于准备、预缓冲或喂数据阶段。
- * @return 活动返回非零，IDLE 或 STOPPING 返回 0。
+ * @brief 判断录音任务是否需要周期推进交接、硬件准备、预缓冲或上行。
+ * @return 有采集工作时返回非零。STOPPING 只允许推进有期限的停止重投。
  */
 static uint8_t qwen_audio_recorder_is_active(void)
 {
     return (s_qwen_audio.recorder_state != QWEN_AUDIO_RECORDER_IDLE) &&
            (s_qwen_audio.recorder_state != QWEN_AUDIO_RECORDER_STOPPING);
+}
+
+/**
+ * @brief 在录音任务核对本地锁存和已签发的完整停止请求。
+ * @return 停止命令尚未入队、等待共享确认或尚未消费释放命令时均禁止打开。
+ */
+static uint8_t qwen_audio_recorder_blocked(void)
+{
+    return s_qwen_audio.recorder_state == QWEN_AUDIO_RECORDER_STOPPING ||
+           s_recorder_stop.requested != s_qwen_audio.recorder_confirmed;
 }
 
 /**
@@ -289,6 +362,7 @@ static uint32_t qwen_audio_calc_player_ms(uint32_t player_bytes)
 #endif
 }
 
+#if D_QWEN_US_AUDIO_FORMAT != D_QWEN_AUDIO_FORMAT_RAW_OPUS
 /**
  * @brief 向 MMI 写入录音并累计实际接收字节。
  * @param[in] recorder_data 本次借用录音缓冲。
@@ -305,9 +379,10 @@ static void qwen_audio_write_recorder_sdk(uint8_t *recorder_data, uint32_t data_
 
     write_len = c_mmi_put_recorder_data(recorder_data, data_len);
     s_qwen_audio.recorder_bytes += write_len;
-    if (s_qwen_audio.recorder_first_packet_logged == 0U) {
+    if (s_qwen_audio.recorder_first_packet_logged == 0U && write_len == data_len) {
         s_qwen_audio.recorder_first_packet_logged = 1U;
-        LOGI(TAG, "recorder first packet=%u", (unsigned)write_len);
+        LOGI(TAG, "recorder first packet=%u T13 rec_gen=%u t_ms=%u", (unsigned)write_len,
+             (unsigned)s_qwen_audio.recorder_cycle, (unsigned)timer_get_ms());
     }
     if (write_len != data_len) {
         LOGW(TAG, "recorder write short: in=%u out=%u", (unsigned)data_len, (unsigned)write_len);
@@ -381,6 +456,8 @@ static void qwen_audio_flush_recorder_prebuffer(void)
     }
 }
 
+#endif
+
 /**
  * @brief 活动期间至多约每秒记录音频收发计数。
  */
@@ -434,6 +511,7 @@ static void qwen_audio_stop_player_inner(void)
 {
     uint8_t player_open;
 
+    s_qwen_audio.player_end_notice_pending = 0U;
     s_player_generation++;
     player_open = qwen_audio_player_hw_open();
     if ((s_qwen_audio.player_running == 0U) && (player_open == 0U)) {
@@ -473,12 +551,12 @@ static d_err_t qwen_audio_start_player_inner(void)
     if (s_qwen_audio.player_running != 0U) {
         return D_OK;
     }
+    s_qwen_audio.player_end_notice_pending = 0U;
     s_player_generation++;
 
 #if (D_QWEN_DIALOG_MODE == D_QWEN_DIALOG_MODE_PUSH2TALK)
     if (s_qwen_audio.recorder_state != QWEN_AUDIO_RECORDER_IDLE) {
-        s_qwen_audio.recorder_stop_requested = 1U;
-        qwen_audio_post_recorder_cmd(QWEN_AUDIO_CMD_STOP_RECORDER);
+        qwen_audio_stop_recorder();
         if (qwen_audio_wait_recorder_idle(QWEN_AUDIO_SWITCH_WAIT_TICKS) != D_OK) {
             return D_ERR_TIMEOUT;
         }
@@ -545,14 +623,25 @@ static d_err_t qwen_audio_start_player_inner(void)
 static d_err_t qwen_audio_prepare_recorder_inner(void)
 {
     uint8_t should_stop_player;
+    d_err_t result;
 
+    if (qwen_audio_recorder_blocked()) return D_ERR_BUSY;
     if (s_audio_admitted != NULL && !s_audio_admitted()) return D_ERR_BUSY;
 
-    if (s_qwen_audio.recorder_state != QWEN_AUDIO_RECORDER_IDLE) {
+    if (s_qwen_audio.recorder_state != QWEN_AUDIO_RECORDER_IDLE &&
+        s_qwen_audio.recorder_state != QWEN_AUDIO_RECORDER_ARMED) {
         return D_OK;
     }
 
     s_qwen_audio.recorder_stop_requested = 0U;
+    /* 共享 STOP 异步执行，旧周期的打开标记不能充当本次 OPEN 确认。 */
+    for (uint32_t tick = 0U; is_audio_record_open(); ++tick) {
+        if (tick >= QWEN_AUDIO_RECORDER_READY_WAIT_TICKS) return D_ERR_TIMEOUT;
+        os_time_dly(1);
+        if (s_qwen_audio.recorder_stop_requested ||
+            (s_qwen_audio.preroll && !s_capture_current(s_qwen_audio.feeding_ticket)) ||
+            (s_audio_admitted && !s_audio_admitted())) return D_ERR_BUSY;
+    }
     qwen_audio_set_recorder_state(QWEN_AUDIO_RECORDER_PREPARING, "prepare");
     should_stop_player = 0U;
 #if (D_QWEN_DIALOG_MODE == D_QWEN_DIALOG_MODE_PUSH2TALK)
@@ -581,16 +670,21 @@ static d_err_t qwen_audio_prepare_recorder_inner(void)
     s_qwen_audio.recorder_pre_bytes = 0U;
     s_qwen_audio.recorder_drop_bytes = 0U;
     s_qwen_audio.recorder_empty_reads = 0U;
+    s_qwen_audio.opus_remaining = 0U;
+    s_qwen_audio.short_count = 0U;
+    s_qwen_audio.short_writes = s_qwen_audio.retry_writes = 0U;
+    s_qwen_audio.history_pending = 0U;
     _device_net_audio_recorder(true);
-    if (qwen_audio_wait_recorder_hw_ready(QWEN_AUDIO_RECORDER_READY_WAIT_TICKS) != D_OK) {
-        _device_net_audio_recorder(false);
+    result = qwen_audio_wait_recorder_hw_ready(QWEN_AUDIO_RECORDER_READY_WAIT_TICKS);
+    if (result != D_OK) {
+        qwen_audio_stop_recorder_inner();
         if (should_stop_player != 0U) {
             _device_net_audio_play(false);
         }
-        qwen_audio_set_recorder_state(QWEN_AUDIO_RECORDER_IDLE, "hw_ready_timeout");
-        LOGW(TAG, "recorder hw ready timeout");
-        return D_ERR_TIMEOUT;
+        LOGW(TAG, "recorder prepare %s rc=%d", result == D_ERR_BUSY ? "revoked" : "hw_ready_timeout", result);
+        return result;
     }
+    s_qwen_audio.prebuffer_ms = timer_get_ms();
     qwen_audio_set_recorder_state(QWEN_AUDIO_RECORDER_PREBUFFERING, "hw_ready");
     LOGI(TAG, "recorder prestart");
     if (should_stop_player != 0U) {
@@ -601,51 +695,125 @@ static d_err_t qwen_audio_prepare_recorder_inner(void)
 }
 
 /**
- * @brief 必要时准备录音，并在没有停止请求时转为向 SDK 喂数据。
+ * @brief 在录音任务内复核启动票据，确认本周期硬件已打开后才进入喂数阶段。
+ * @param[in] ticket 随队列命令传递的启动票据。
+ * @return D_OK 表示已进入 FEEDING，撤销、交接或硬件失败返回对应错误。
  */
-static void qwen_audio_start_recorder_inner(void)
+static d_err_t qwen_audio_start_recorder_inner(uint32_t ticket)
 {
-    if (s_audio_admitted != NULL && !s_audio_admitted()) return;
-    if (s_qwen_audio.recorder_state == QWEN_AUDIO_RECORDER_IDLE) {
-        if (qwen_audio_prepare_recorder_inner() != D_OK) {
-            return;
-        }
-    }
-    if (s_qwen_audio.recorder_state == QWEN_AUDIO_RECORDER_IDLE) {
-        return;
-    }
+    d_err_t result;
 
-    if (s_qwen_audio.recorder_stop_requested != 0U) {
-        return;
+    if (qwen_audio_recorder_blocked()) return D_ERR_BUSY;
+    if (s_capture_current && !s_capture_current(ticket)) return D_ERR_BUSY;
+    /* 窗口到期后的正式开始可能先于下一次泵送，先销毁原票据留下的语音。 */
+    if (s_qwen_audio.feeding_ticket && s_qwen_audio.feeding_ticket != ticket)
+        qwen_audio_stop_recorder_inner();
+    if (s_audio_admitted && !s_audio_admitted()) return D_ERR_BUSY;
+    if (s_qwen_audio.recorder_state == QWEN_AUDIO_RECORDER_IDLE) {
+        result = qwen_audio_prepare_recorder_inner();
+        if (result != D_OK) return result;
     }
+    if (s_capture_current && !s_capture_current(ticket)) {
+        qwen_audio_stop_recorder_inner();
+        return D_ERR_BUSY;
+    }
+    if (s_qwen_audio.recorder_stop_requested || !qwen_audio_recorder_is_ready()) return D_ERR_BUSY;
+    if (!is_audio_record_open()) return D_ERR_IO;
 
+    s_qwen_audio.feeding_ticket = ticket;
     qwen_audio_set_recorder_state(QWEN_AUDIO_RECORDER_FEEDING, "start");
-    LOGI(TAG, "recorder started cache=%u",
-         (unsigned)cbuf_get_data_size(&s_qwen_audio.recorder_pre_cbuf));
+    return D_OK;
 }
 
 /**
- * @brief 停止录音生产、清预缓冲并提交共享编码停止。
- * @note 本地 IDLE 不证明共享编码器已完成关闭。
+ * @brief 录音任务撤销采集，清除历史帧和短写尾部，再提交普通停止请求。
+ * @note 预录打开后撤销或受检交接时保留 STOPPING。按键对讲、正常上行结束等轻量停止沿用原交接。
+ *       仅排队等待交接的 ARMED 尚未发起硬件打开。清理时的生产者确认也覆盖空闲录音任务。
  */
 static void qwen_audio_stop_recorder_inner(void)
 {
-    if (s_qwen_audio.recorder_state == QWEN_AUDIO_RECORDER_IDLE) {
-        s_qwen_audio.recorder_stop_requested = 0U;
-        return;
-    }
+    const qwen_audio_recorder_state_e previous = s_qwen_audio.recorder_state;
+    const uint8_t armed = previous == QWEN_AUDIO_RECORDER_ARMED;
+    const uint8_t has_open_request = previous != QWEN_AUDIO_RECORDER_IDLE &&
+        previous != QWEN_AUDIO_RECORDER_STOPPING && !armed;
+    const uint8_t is_light_stop = previous == QWEN_AUDIO_RECORDER_FEEDING && s_qwen_audio.recorder_stop_requested;
+    const uint8_t needs_barrier = qwen_audio_recorder_blocked() ||
+        (has_open_request && s_qwen_audio.preroll && !is_light_stop);
 
-    qwen_audio_set_recorder_state(QWEN_AUDIO_RECORDER_STOPPING, "stop");
+    if (previous == QWEN_AUDIO_RECORDER_STOPPING && !s_qwen_audio.recorder_stop_ack) return;
+    if ((s_qwen_audio.preroll && !armed) || s_qwen_audio.opus_remaining) {
+        s_qwen_audio.recorder_drop_bytes += s_qwen_audio.opus_remaining +
+            cbuf_get_data_size(&s_qwen_audio.recorder_pre_cbuf);
+        LOGI(TAG, "recorder release ticket=%u pre=%u short=%u retries=%u drop=%u",
+             (unsigned)s_qwen_audio.feeding_ticket, (unsigned)s_qwen_audio.recorder_pre_bytes,
+             (unsigned)s_qwen_audio.short_writes, (unsigned)s_qwen_audio.retry_writes,
+             (unsigned)s_qwen_audio.recorder_drop_bytes);
+    }
+    s_qwen_audio.feeding_ticket = 0U;
+    s_qwen_audio.preroll = s_qwen_audio.history_pending = 0U;
+    s_qwen_audio.opus_remaining = s_qwen_audio.short_count = 0U;
     s_qwen_audio.recorder_stop_requested = 0U;
-    _device_net_audio_recorder(false);
-    _device_wbuf_clear();
+    if (previous == QWEN_AUDIO_RECORDER_IDLE && !needs_barrier) return;
+    qwen_audio_set_recorder_state(QWEN_AUDIO_RECORDER_STOPPING, "stop");
     cbuf_clear(&s_qwen_audio.recorder_pre_cbuf);
-    qwen_audio_set_recorder_state(QWEN_AUDIO_RECORDER_IDLE, "stopped");
+    /* 单一录音任务独占内存，清除逻辑指针之外的已读、未读和短写尾部。 */
+    memset(s_qwen_audio.recorder_pre_cbuf_mem, 0, sizeof(s_qwen_audio.recorder_pre_cbuf_mem));
+    memset(s_qwen_audio.recorder_buf, 0, sizeof(s_qwen_audio.recorder_buf));
+    if (has_open_request) {
+        s_qwen_audio.stop_started_ms = s_qwen_audio.stop_last_ms = timer_get_ms();
+        _device_net_audio_recorder(false);
+        _device_wbuf_clear();
+        s_qwen_audio.stop_retry_pending = needs_barrier && !s_qwen_audio.recorder_stop_ack &&
+                                          is_audio_record_open();
+    }
+    if (!needs_barrier) qwen_audio_set_recorder_state(QWEN_AUDIO_RECORDER_IDLE, "stopped");
     LOGI(TAG, "recorder stopped bytes=%u pre=%u drop=%u empty=%u",
          (unsigned)s_qwen_audio.recorder_bytes,
          (unsigned)s_qwen_audio.recorder_pre_bytes,
          (unsigned)s_qwen_audio.recorder_drop_bytes,
          (unsigned)s_qwen_audio.recorder_empty_reads);
+}
+
+/**
+ * @brief 在录音任务内按单调时间有限重投，首次请求后最多追加三次。
+ * @note 打开视图撤销或重投耗尽只结束轮询。共享停止结果仍由生命周期任务确认。
+ */
+static void qwen_audio_retry_recorder_stop(void)
+{
+    if (!s_qwen_audio.stop_retry_pending) return;
+    if (!is_audio_record_open()) {
+        s_qwen_audio.stop_retry_pending = 0U;
+        return;
+    }
+    const uint32_t now = timer_get_ms();
+    if ((uint32_t)(now - s_qwen_audio.stop_started_ms) >= QWEN_AUDIO_STOP_CONFIRM_MS) {
+        s_qwen_audio.stop_retry_pending = 0U;
+        LOGW(TAG, "recorder stop unconfirmed rec_gen=%u", (unsigned)s_qwen_audio.recorder_cycle);
+        return;
+    }
+    if ((uint32_t)(now - s_qwen_audio.stop_last_ms) < QWEN_AUDIO_STOP_RETRY_MS) return;
+    s_qwen_audio.stop_last_ms = now;
+    _device_net_audio_recorder(false);
+}
+
+/**
+ * @brief 封闭录音生产者，或消费共享停止成功后排在新采集命令之前的释放确认。
+ * @param[in] cmd 停止确认或释放命令。
+ * @note 录音任务独占本地阶段。服务任务只有收到下一轮生产者确认后才可覆盖回传序号。
+ */
+static void qwen_audio_recorder_barrier(uint32_t cmd)
+{
+    if (cmd == QWEN_AUDIO_CMD_STOP_RECORDER_ACK) {
+        s_qwen_audio.stop_retry_pending = 0U;
+        s_qwen_audio.recorder_stop_ack = s_recorder_stop.requested;
+        qwen_audio_stop_recorder_inner();
+        d_audio_stop_ticket_complete(&s_recorder_stop, s_qwen_audio.recorder_stop_ack);
+    } else if (cmd == QWEN_AUDIO_CMD_RECORDER_RELEASE && s_qwen_audio.recorder_stop_ack &&
+               s_qwen_audio.recorder_stop_ack == s_qwen_audio.recorder_confirmed) {
+        s_qwen_audio.recorder_stop_ack = 0U;
+        s_qwen_audio.recorder_stop_requested = 0U;
+        qwen_audio_set_recorder_state(QWEN_AUDIO_RECORDER_IDLE, "shared_stop_confirmed");
+    }
 }
 
 /**
@@ -734,13 +902,15 @@ static d_err_t qwen_audio_wait_recorder_ready(uint32_t wait_ticks)
 /**
  * @brief 有限等待共享底层录音打开视图。
  * @param[in] wait_ticks 最多等待系统节拍数，每轮延时一拍。
- * @return 打开返回 D_OK，否则 D_ERR_TIMEOUT。
+ * @return 确认打开返回 D_OK，预录停止、票据失效或同行撤销返回 D_ERR_BUSY，等待耗尽返回 D_ERR_TIMEOUT。
  */
 static d_err_t qwen_audio_wait_recorder_hw_ready(uint32_t wait_ticks)
 {
     uint32_t tick;
 
     for (tick = 0U; tick < wait_ticks; tick++) {
+        if (s_qwen_audio.preroll && (s_qwen_audio.recorder_stop_requested ||
+            !s_capture_current(s_qwen_audio.feeding_ticket) || !s_audio_admitted())) return D_ERR_BUSY;
         if (is_audio_record_open() != 0) {
             return D_OK;
         }
@@ -751,24 +921,51 @@ static d_err_t qwen_audio_wait_recorder_hw_ready(uint32_t wait_ticks)
 }
 
 /**
- * @brief 在录音任务内顺序执行准备、启停及带票据停止确认。
+ * @brief 在录音任务内顺序执行准备、启停、生产者封闭及受检释放。
  * @param[in] cmd QWEN_AUDIO_CMD_* 命令。
  */
 static void qwen_audio_handle_recorder_cmd(uint32_t cmd)
 {
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    if (cmd > 0x0fU && (cmd & 0x0fU) == QWEN_AUDIO_CMD_ARM_RECORDER) {
+        uint32_t ticket = cmd >> 4U;
+        if (!s_capture_current || !s_capture_current(ticket)) {
+            /* 短暂抢占也必须结算原票，已撤销或换代的回调由服务层拒绝。 */
+            if (s_capture_complete) s_capture_complete(ticket, D_ERR_BUSY);
+            return;
+        }
+        if (qwen_audio_recorder_blocked() || s_qwen_audio.recorder_state != QWEN_AUDIO_RECORDER_IDLE) {
+            if (s_qwen_audio.feeding_ticket != ticket) s_capture_complete(ticket, D_ERR_BUSY);
+            return;
+        }
+        s_qwen_audio.recorder_stop_requested = 0U;
+        s_qwen_audio.feeding_ticket = ticket;
+        s_qwen_audio.preroll = 1U;
+        s_qwen_audio.arm_ms = timer_get_ms();
+        qwen_audio_set_recorder_state(QWEN_AUDIO_RECORDER_ARMED, "wakeup");
+        LOGI(TAG, "ARMED ticket=%u t_ms=%u", (unsigned)ticket, (unsigned)s_qwen_audio.arm_ms);
+        return;
+    }
+#endif
+    if (cmd > 0x0fU && (cmd & 0x0fU) == QWEN_AUDIO_CMD_START_RECORDER) {
+        uint32_t ticket = cmd >> 4U;
+        d_err_t result = qwen_audio_start_recorder_inner(ticket);
+        if (s_capture_complete && !s_capture_complete(ticket, result) && result == D_OK) {
+            /* 打开完成与撤销并发时，在本轮泵送之前停止已失去归属的采集。 */
+            qwen_audio_stop_recorder_inner();
+        }
+        return;
+    }
     switch (cmd) {
     case QWEN_AUDIO_CMD_PREPARE_RECORDER:
         (void)qwen_audio_prepare_recorder_inner();
-        break;
-    case QWEN_AUDIO_CMD_START_RECORDER:
-        qwen_audio_start_recorder_inner();
         break;
     case QWEN_AUDIO_CMD_STOP_RECORDER:
         qwen_audio_stop_recorder_inner();
         break;
     case QWEN_AUDIO_CMD_STOP_RECORDER_ACK:
-        qwen_audio_stop_recorder_inner();
-        d_audio_stop_ticket_complete(&s_recorder_stop, s_recorder_stop.requested);
+    case QWEN_AUDIO_CMD_RECORDER_RELEASE:
+        qwen_audio_recorder_barrier(cmd);
         break;
     case QWEN_AUDIO_CMD_EXIT:
         s_qwen_audio.exit_req = 1U;
@@ -816,18 +1013,213 @@ static void qwen_audio_handle_player_cmd(uint32_t cmd)
     }
 }
 
+#if D_QWEN_US_AUDIO_FORMAT == D_QWEN_AUDIO_FORMAT_RAW_OPUS
 /**
- * @brief 先排预缓冲，再从底层采集；按阶段缓存或送入 SDK。
+ * @brief 校验本周期采集与 SDK 写入的所有权。
+ * @return 正在停止、票据失效、同行占用或硬件丢失时返回对应错误。
+ * @note 无票据仅用于原有 PTT 按键准备，进入正式上行后必须具备采集票据。
+ */
+static d_err_t qwen_audio_check_capture(void)
+{
+    uint32_t ticket = s_qwen_audio.feeding_ticket;
+    if (s_qwen_audio.recorder_stop_requested || s_qwen_audio.exit_req) return D_ERR_BUSY;
+    if (ticket && s_capture_current && !s_capture_current(ticket)) return D_ERR_BUSY;
+    if (s_audio_admitted && !s_audio_admitted()) return D_ERR_BUSY;
+    if (!is_audio_record_open()) return D_ERR_IO;
+    return D_OK;
+}
+
+/**
+ * @brief 按记录的偏移续写当前帧，完整接收后才从队首取下一帧。
+ * @return 无数据、等待重试或已完成本轮预算时返回 D_OK；过载和撤销返回实际错误。
+ * @note 每次最多提交三帧。短写立即让出本轮，保留原帧且下一轮仍先采集实时数据。
+ */
+static d_err_t qwen_audio_drain_opus(void)
+{
+    for (unsigned i = 0U; i < QWEN_AUDIO_SEND_BUDGET; ++i) {
+        d_err_t result;
+        uint32_t accepted, remaining;
+        if (!s_qwen_audio.opus_remaining) {
+            if (cbuf_get_data_size(&s_qwen_audio.recorder_pre_cbuf) < QWEN_AUDIO_OPUS_FRAME) break;
+            if (cbuf_read(&s_qwen_audio.recorder_pre_cbuf, s_qwen_audio.recorder_buf,
+                          QWEN_AUDIO_OPUS_FRAME) != QWEN_AUDIO_OPUS_FRAME) return D_ERR_IO;
+            s_qwen_audio.opus_remaining = QWEN_AUDIO_OPUS_FRAME;
+        }
+        result = qwen_audio_check_capture();
+        if (result != D_OK) return result;
+        remaining = s_qwen_audio.opus_remaining;
+        if (s_qwen_audio.short_count) {
+            if ((uint32_t)(timer_get_ms() - s_qwen_audio.short_since_ms) >= QWEN_AUDIO_WRITE_TIMEOUT_MS)
+                return D_ERR_TIMEOUT;
+            s_qwen_audio.retry_writes++;
+        }
+        accepted = c_mmi_put_recorder_data(s_qwen_audio.recorder_buf + (QWEN_AUDIO_OPUS_FRAME - remaining),
+                                           remaining);
+        if (accepted > remaining) return D_ERR_IO;
+        s_qwen_audio.recorder_bytes += accepted;
+        s_qwen_audio.opus_remaining = (uint16_t)(remaining - accepted);
+        if (s_qwen_audio.opus_remaining) {
+            if (!s_qwen_audio.short_count) s_qwen_audio.short_since_ms = timer_get_ms();
+            s_qwen_audio.short_writes++;
+            if (++s_qwen_audio.short_count >= QWEN_AUDIO_WRITE_RETRY_LIMIT) return D_ERR_TIMEOUT;
+            break;
+        }
+        s_qwen_audio.short_count = 0U;
+        if (!s_qwen_audio.recorder_first_packet_logged) {
+            s_qwen_audio.recorder_first_packet_logged = 1U;
+            LOGI(TAG, "recorder first packet=%u T13 rec_gen=%u t_ms=%u", QWEN_AUDIO_OPUS_FRAME,
+                 (unsigned)s_qwen_audio.recorder_cycle, (unsigned)timer_get_ms());
+        }
+        if (s_qwen_audio.history_pending && s_qwen_audio.recorder_bytes >= s_qwen_audio.recorder_pre_bytes) {
+            s_qwen_audio.history_pending = 0U;
+            LOGI(TAG, "preroll drained ticket=%u frames=%u bytes=%u short=%u retries=%u drop=%u",
+                 (unsigned)s_qwen_audio.feeding_ticket,
+                 (unsigned)(s_qwen_audio.recorder_pre_bytes / QWEN_AUDIO_OPUS_FRAME),
+                 (unsigned)s_qwen_audio.recorder_pre_bytes, (unsigned)s_qwen_audio.short_writes,
+                 (unsigned)s_qwen_audio.retry_writes, (unsigned)s_qwen_audio.recorder_drop_bytes);
+        }
+    }
+    return D_OK;
+}
+
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+/**
+ * @brief 在录音任务内推进一次非阻塞交接，取得停麦和 T7 确认后准备硬件。
+ * @return D_OK 表示本轮推进正常，仍为 ARMED 时继续等待交接；其余结果保留实际失败原因。
+ */
+static d_err_t qwen_audio_open_armed(void)
+{
+    uint32_t ticket = s_qwen_audio.feeding_ticket;
+    uint32_t released_ms;
+    d_err_t result;
+    if (s_qwen_audio.recorder_stop_requested || !s_capture_current(ticket)) return D_ERR_NOT_READY;
+    if ((uint32_t)(timer_get_ms() - s_qwen_audio.arm_ms) >= QWEN_AUDIO_ARM_WAIT_MS) return D_ERR_TIMEOUT;
+    result = s_handoff_step(ticket, &released_ms);
+    if (result == D_ERR_BUSY) return D_OK;
+    if (result != D_OK) return result;
+    if (!s_audio_admitted() || !s_capture_current(ticket)) return D_ERR_NOT_READY;
+    result = qwen_audio_prepare_recorder_inner();
+    if (result != D_OK) return result;
+    result = qwen_audio_check_capture();
+    if (result != D_OK) return D_ERR_NOT_READY;
+    LOGI(TAG, "T12_pre ticket=%u t_ms=%u t7_to_pre_ms=%u prepare_ms=%u", (unsigned)ticket,
+         (unsigned)s_qwen_audio.prebuffer_ms, (unsigned)(s_qwen_audio.prebuffer_ms - released_ms),
+         (unsigned)(s_qwen_audio.prebuffer_ms - s_qwen_audio.recorder_prepare_ms));
+    return D_OK;
+}
+
+/**
+ * @brief 用同一票据结算预录窗口、硬件就绪与正式上行意图。
+ * @param[in] queued 包含本轮读取在内的本地语音字节数。
+ * @return 继续收录或已转正式上行返回 D_OK；超时或票据已撤销时要求停止。
+ */
+static d_err_t qwen_audio_advance_preroll(uint32_t queued)
+{
+    uint32_t ticket = s_qwen_audio.feeding_ticket;
+    uint8_t expired = queued >= QWEN_AUDIO_PREROLL_LIMIT ||
+        (uint32_t)(timer_get_ms() - s_qwen_audio.prebuffer_ms) >= QWEN_AUDIO_PREROLL_MS;
+    qwen_preroll_action_e action = s_preroll_advance(ticket, expired, s_qwen_audio.prebuffer_ms);
+    if (action == QWEN_PREROLL_ABORT) {
+        if (expired) LOGW(TAG, "preroll timeout ticket=%u bytes=%u repeat=1", (unsigned)ticket, (unsigned)queued);
+        return expired ? D_ERR_TIMEOUT : D_ERR_BUSY;
+    }
+    if (action == QWEN_PREROLL_FEED) {
+        s_qwen_audio.history_pending = 1U;
+        qwen_audio_set_recorder_state(QWEN_AUDIO_RECORDER_FEEDING, "speech_start");
+        if (!s_capture_complete(ticket, D_OK)) return D_ERR_BUSY;
+    }
+    return D_OK;
+}
+#endif
+
+/**
+ * @brief 分片采集到同一个 FIFO，队首暂存区和实时读取区复用原有录音缓冲。
+ * @return D_OK 表示本轮正常，缓冲不足、硬件失效、超时及取消均返回错误并由录音任务清理。
+ * @note 只在完整的 240 字节帧上开始 SDK 写入。发生拥塞时不覆盖历史数据。
+ */
+static d_err_t qwen_audio_pump_opus(void)
+{
+    uint8_t *input = s_qwen_audio.recorder_buf + QWEN_AUDIO_OPUS_FRAME;
+    uint32_t queued = cbuf_get_data_size(&s_qwen_audio.recorder_pre_cbuf);
+    d_err_t result = qwen_audio_check_capture();
+    if (result != D_OK) return result;
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    if (s_qwen_audio.preroll && !qwen_audio_recorder_can_feed_sdk()) {
+        result = qwen_audio_advance_preroll(queued);
+        if (result != D_OK) return result;
+    }
+#endif
+    int length = _device_get_voice_data(input, QWEN_AUDIO_OPUS_FRAME);
+    if (length < 0 || (uint32_t)length > QWEN_AUDIO_OPUS_FRAME) return D_ERR_IO;
+    uint32_t count = (uint32_t)length;
+    result = qwen_audio_check_capture();
+    if (result != D_OK) {
+        s_qwen_audio.recorder_drop_bytes += count;
+        return result;
+    }
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    if (s_qwen_audio.preroll && !qwen_audio_recorder_can_feed_sdk()) {
+        result = qwen_audio_advance_preroll(queued + count);
+        if (result != D_OK) {
+            s_qwen_audio.recorder_drop_bytes += count;
+            return result;
+        }
+    }
+#endif
+    if (!count) {
+        s_qwen_audio.recorder_empty_reads++;
+    } else {
+        if (count > QWEN_AUDIO_REC_PREBUF_SIZE - queued ||
+            cbuf_write(&s_qwen_audio.recorder_pre_cbuf, input, count) != count) {
+            s_qwen_audio.recorder_drop_bytes += count;
+            return D_ERR_FULL;
+        }
+        if (!qwen_audio_recorder_can_feed_sdk()) s_qwen_audio.recorder_pre_bytes += count;
+        if (!s_qwen_audio.recorder_capture_first_packet_logged && queued + count >= QWEN_AUDIO_OPUS_FRAME) {
+            s_qwen_audio.recorder_capture_first_packet_logged = 1U;
+            LOGI(TAG, "recorder first frame ticket=%u t_ms=%u pre=%u", (unsigned)s_qwen_audio.feeding_ticket,
+                 (unsigned)timer_get_ms(), (unsigned)s_qwen_audio.recorder_pre_bytes);
+        }
+    }
+    if (!qwen_audio_recorder_can_feed_sdk()) return D_OK;
+    return qwen_audio_drain_opus();
+}
+
+#endif
+
+/**
+ * @brief 在唯一录音任务中推进采集，RAW_OPUS 保持先入先出，PCM 沿用原链路。
  */
 static void qwen_audio_pump_recorder(void)
 {
-    uint32_t read_len;
-
-    if (qwen_audio_recorder_is_active() == 0U) {
+    if (s_qwen_audio.recorder_state == QWEN_AUDIO_RECORDER_STOPPING) {
+        qwen_audio_retry_recorder_stop();
         return;
     }
-
+    if (qwen_audio_recorder_is_active() == 0U) return;
+#if D_QWEN_US_AUDIO_FORMAT == D_QWEN_AUDIO_FORMAT_RAW_OPUS
+    uint32_t ticket = s_qwen_audio.feeding_ticket;
+    d_err_t result = D_OK;
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+    if (s_qwen_audio.recorder_state == QWEN_AUDIO_RECORDER_ARMED) {
+        result = qwen_audio_open_armed();
+        if (result == D_OK && s_qwen_audio.recorder_state == QWEN_AUDIO_RECORDER_ARMED) return;
+    }
+#endif
+    if (result == D_OK) result = qwen_audio_pump_opus();
+    if (result != D_OK) {
+        qwen_audio_stop_recorder_inner();
+        if (ticket && s_capture_complete) s_capture_complete(ticket, result);
+    }
+#else
+    uint32_t read_len;
     if (qwen_audio_recorder_can_feed_sdk() != 0U) {
+        if (s_qwen_audio.feeding_ticket && !is_audio_record_open()) {
+            uint32_t ticket = s_qwen_audio.feeding_ticket;
+            qwen_audio_stop_recorder_inner();
+            if (s_capture_complete) s_capture_complete(ticket, D_ERR_IO);
+            return;
+        }
         qwen_audio_flush_recorder_prebuffer();
     }
 
@@ -850,6 +1242,20 @@ static void qwen_audio_pump_recorder(void)
     }
 
     qwen_audio_write_recorder_sdk(s_qwen_audio.recorder_buf, read_len);
+#endif
+}
+
+/**
+ * @brief 仅播放器任务调用；队满时保留本次排空通知，启停换代时取消旧通知。
+ */
+static void qwen_audio_notify_local_end(void)
+{
+    uint32_t generation = s_player_generation;
+    d_err_t result = d_event_try_post(EVT_QWEN_TTS_LOCAL_END, &generation, sizeof(generation));
+    s_qwen_audio.player_end_notice_pending = result == D_ERR_FULL;
+    if (result != D_OK && result != D_ERR_FULL) {
+        LOGW(TAG, "local drain notification rejected: gen=%u result=%d", (unsigned)generation, result);
+    }
 }
 
 /**
@@ -869,6 +1275,10 @@ static void qwen_audio_pump_player(void)
     uint32_t sdk_read_finished_ms;
 #endif
 
+    if (s_qwen_audio.player_end_notice_pending) {
+        qwen_audio_notify_local_end();
+        return;
+    }
     if ((s_qwen_audio.player_running == 0U) || (s_qwen_audio.player_feed_enabled == 0U)) {
         return;
     }
@@ -995,10 +1405,7 @@ static void qwen_audio_pump_player(void)
                      (unsigned)qwen_audio_calc_player_ms(s_qwen_audio.player_bytes),
                      (unsigned)s_qwen_audio.player_empty_reads,
                      (unsigned)s_qwen_audio.player_full_writes);
-                {
-                    uint32_t generation = s_player_generation;
-                    d_event_post(EVT_QWEN_TTS_LOCAL_END, &generation, sizeof(generation));
-                }
+                qwen_audio_notify_local_end();
             }
         } else {
             s_qwen_audio.player_empty_reads++;
@@ -1041,8 +1448,9 @@ static void qwen_audio_pump_player(void)
     if ((s_qwen_audio.player_first_packet_logged == 0U) &&
         (write_len > 0) && ((uint32_t)write_len == read_len)) {
         s_qwen_audio.player_first_packet_logged = 1U;
-        LOGI(TAG, "player first packet=%d gen=%u at=%u", write_len,
-             (unsigned)qwen_audio_player_generation(), (unsigned)timer_get_ms());
+        LOGI(TAG, "player first packet=%d gen=%u t_ms=%u profile=%s", write_len,
+             (unsigned)qwen_audio_player_generation(), (unsigned)timer_get_ms(),
+             s_qwen_audio.player_cue_profile ? "cue" : "normal");
     }
 }
 
@@ -1061,6 +1469,7 @@ static void qwen_audio_player_task(void *priv)
     LOGI(TAG, "player task start");
     while (s_qwen_audio.exit_req == 0U) {
         timeout = (s_qwen_audio.player_running != 0U) ? 1 : 0;
+        if (s_qwen_audio.player_end_notice_pending) timeout = 5; /* 队满时等五个 tick，命令仍可立即唤醒。 */
         msg = NULL;
         ret = os_q_pend(&s_qwen_audio.player_msg_q, timeout, &msg);
         if (ret == 0) {
@@ -1090,7 +1499,8 @@ static void qwen_audio_task(void *priv)
     (void)priv;
     LOGI(TAG, "audio task start");
     while (s_qwen_audio.exit_req == 0U) {
-        timeout = ((qwen_audio_recorder_is_active() != 0U) || (s_qwen_audio.player_running != 0U)) ? 1 : 0;
+        /* 封闭重投后只等队列消息，播放器有独立的工作任务。 */
+        timeout = qwen_audio_recorder_is_active() || s_qwen_audio.stop_retry_pending ? 1 : 0;
         msg = NULL;
         ret = os_q_pend(&s_qwen_audio.msg_q, timeout, &msg);
         if (ret == 0) {
@@ -1108,18 +1518,18 @@ static void qwen_audio_task(void *priv)
 }
 
 /**
- * @brief 已初始化时尝试投递录音命令，失败仅记录日志。
- * @param[in] cmd 录音命令编号。
+ * @brief 尝试向录音任务投递一个命令字。
+ * @param[in] cmd 录音命令与可选启动票据。
+ * @return 入队成功返回 D_OK，否则返回未初始化或队列满。
  */
-static void qwen_audio_post_recorder_cmd(uint32_t cmd)
+static d_err_t qwen_audio_post_recorder_cmd(uint32_t cmd)
 {
-    if (s_qwen_audio.is_initialized == 0U) {
-        return;
-    }
-
+    if (!s_qwen_audio.is_initialized) return D_ERR_NOT_READY;
     if (os_q_post(&s_qwen_audio.msg_q, (void *)(uintptr_t)cmd) != 0) {
         LOGW(TAG, "post cmd failed: %u", (unsigned)cmd);
+        return D_ERR_FULL;
     }
+    return D_OK;
 }
 
 /**
@@ -1242,6 +1652,7 @@ void qwen_audio_deinit(void)
         return;
     }
 
+    if (s_capture_complete) s_capture_complete(0U, D_OK);
     qwen_audio_post_recorder_cmd(QWEN_AUDIO_CMD_EXIT);
     qwen_audio_post_player_cmd(QWEN_AUDIO_CMD_EXIT);
     if (s_qwen_audio.player_task_pid != 0) {
@@ -1284,12 +1695,24 @@ d_err_t qwen_audio_prepare_recorder(void)
     return qwen_audio_wait_recorder_ready(QWEN_AUDIO_RECORDER_READY_WAIT_TICKS);
 }
 
+#if D_QWEN_WAKEUP_PREROLL_ENABLE
+/** @brief 只投递预录票据，采集任务异步等待交接，完整合同见 qwen_audio.h。 */
+d_err_t qwen_audio_arm_recorder(uint32_t ticket)
+{
+    if (!ticket || ticket > QWEN_AUDIO_CAPTURE_TICKET_MAX) return D_ERR_INVALID_ARG;
+    if (!s_capture_current || !s_capture_complete || !s_audio_admitted ||
+        !s_handoff_step || !s_preroll_advance) return D_ERR_NOT_READY;
+    return qwen_audio_post_recorder_cmd((ticket << 4U) | QWEN_AUDIO_CMD_ARM_RECORDER);
+}
+#endif
+
 /**
  * @brief 非阻塞投递开始向 SDK 送录音数据的命令；完整合同见 qwen_audio.h。
  */
-void qwen_audio_start_recorder(void)
+d_err_t qwen_audio_start_recorder(uint32_t ticket)
 {
-    qwen_audio_post_recorder_cmd(QWEN_AUDIO_CMD_START_RECORDER);
+    if (!ticket || ticket > QWEN_AUDIO_CAPTURE_TICKET_MAX) return D_ERR_INVALID_ARG;
+    return qwen_audio_post_recorder_cmd((ticket << 4U) | QWEN_AUDIO_CMD_START_RECORDER);
 }
 
 /**
@@ -1298,6 +1721,7 @@ void qwen_audio_start_recorder(void)
 void qwen_audio_stop_recorder(void)
 {
     s_qwen_audio.recorder_stop_requested = 1U;
+    if (s_capture_complete) s_capture_complete(0U, D_OK);
     qwen_audio_post_recorder_cmd(QWEN_AUDIO_CMD_STOP_RECORDER);
 }
 
@@ -1354,6 +1778,7 @@ d_err_t qwen_audio_stop_all_wait(uint32_t timeout_ms)
     (void)d_audio_stop_ticket_begin(&s_recorder_stop);
     (void)d_audio_stop_ticket_begin(&s_player_stop);
     s_qwen_audio.recorder_stop_requested = 1U;
+    if (s_capture_complete) s_capture_complete(0U, D_OK);
     if (!s_recorder_stop.submitted) {
         if (os_q_post(&s_qwen_audio.msg_q,
                       (void *)(uintptr_t)QWEN_AUDIO_CMD_STOP_RECORDER_ACK) != 0)
@@ -1373,8 +1798,15 @@ d_err_t qwen_audio_stop_all_wait(uint32_t timeout_ms)
             uint32_t elapsed = (uint32_t)(timer_get_ms() - start_ms);
             d_err_t result;
             if (elapsed >= timeout_ms) return D_ERR_TIMEOUT;
-            result = d_audio_shared_stop_wait(timeout_ms - elapsed);
-            if (result != D_OK) return result;
+            /* 仅生命周期任务写确认序号。回传队满时保留两张票，下次只重投释放命令。 */
+            if (s_qwen_audio.recorder_confirmed != s_recorder_stop.requested) {
+                result = d_audio_shared_stop_wait(timeout_ms - elapsed);
+                if (result != D_OK) return result;
+                s_qwen_audio.recorder_confirmed = s_recorder_stop.requested;
+            }
+            if (os_q_post(&s_qwen_audio.msg_q,
+                          (void *)(uintptr_t)QWEN_AUDIO_CMD_RECORDER_RELEASE) != 0)
+                return D_ERR_FULL;
             d_audio_stop_ticket_finish(&s_recorder_stop);
             d_audio_stop_ticket_finish(&s_player_stop);
             return D_OK;

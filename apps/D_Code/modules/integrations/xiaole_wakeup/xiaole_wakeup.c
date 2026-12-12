@@ -12,6 +12,7 @@
 #include "server/server_core.h"
 #include "os/os_api.h"
 #include "system/includes.h"
+#include "spinlock.h"
 #include "sdk/lx_aec_limit.h"
 #include <stdint.h>
 #include <string.h>
@@ -63,6 +64,8 @@
 #define XIAOLE_CMD_WAKEUP 3U
 #define XIAOLE_CMD_EXIT 4U
 #define XIAOLE_CMD_STOP_ACK 5U
+#define XIAOLE_CMD_ENC_ERR 6U
+#define XIAOLE_FAULT_POLL_TICKS 50
 #define XIAOLE_MAX_FRAME_SAMPLES 160U
 
 typedef enum {
@@ -76,18 +79,30 @@ typedef struct {
     uint8_t is_initialized;
     uint8_t exit_req;
     uint8_t wakeup_pending;
+    uint8_t wakeup_posting;       /**< 投递返回前允许工作任务消费已到队的命令。 */
+    uint8_t encoder_fault;        /**< 编码器已失效，仅在真实停止成功后复位。 */
+    uint32_t encoder_errors;      /**< 当前服务累计收到的有效编码器错误次数。 */
+    uint32_t recovery_post_failures; /**< 错误命令未入队次数，工作任务仍会检查锁存。 */
+    uint32_t wakeup_post_failures;   /**< 唤醒命令未入队次数，下一次检测可重新申请。 */
     volatile xiaole_wakeup_state_e state;
     volatile d_err_t stop_result;
+    d_err_t checked_result;        /**< 停止票据独占的完成结果，普通 STOP 不能覆盖。 */
+    uint8_t is_start_posting;      /**< 已取得启动资格，尚未结束队列投递。 */
+    uint8_t is_stop_posting;       /**< 停止事务正在锁外投递，禁止并发重复提交。 */
     uint8_t algorithm_started;
     volatile uint8_t algorithm_stop_failed;
     volatile uint8_t shutting_down;
     volatile uint32_t listening_generation;
+    volatile uint32_t wakeup_callback_ms;  /**< 本轮首个有效回调的单调毫秒，仅供工作任务计时。 */
     int task_pid;
     struct server *enc_server;
 } xiaole_wakeup_ctx_t;
 
 static xiaole_wakeup_ctx_t s_xiaole_ctx;
 static d_audio_stop_ticket_t s_xiaole_stop;
+static DEFINE_SPINLOCK(s_xiaole_stop_lock);
+/* 跨服务重建保留编号，同一会话的旧编码器回调也不能影响新实例。 */
+static uint32_t s_encoder_instance;
 
 static d_err_t xiaole_wakeup_post_cmd(uint32_t cmd, uint32_t generation);
 static d_err_t xiaole_enc_stop_inner(void);
@@ -97,18 +112,35 @@ static d_err_t xiaole_enc_stop_inner(void);
  * @param[in] data 算法数据，本实现不使用。
  * @param[in] len 算法数据长度，本实现不使用。
  * @param[in] type 检测类型，小于 1 时忽略。
+ * @note 锁外投递；先行消费或停止会撤销预留，失败不保留待处理状态及旧时间戳。
  */
 static void xiaole_wakeup_callback(void *data, int len, int type)
 {
-    uint32_t generation = s_xiaole_ctx.listening_generation;
     (void)data;
     (void)len;
-    if (type < 1 || s_xiaole_ctx.state != XIAOLE_STATE_LISTENING || s_xiaole_ctx.shutting_down) {
+    if (type < 1) return;
+    spin_lock(&s_xiaole_stop_lock);
+    if (s_xiaole_ctx.state != XIAOLE_STATE_LISTENING || s_xiaole_ctx.shutting_down ||
+        s_xiaole_ctx.encoder_fault || s_xiaole_stop.pending ||
+        s_xiaole_ctx.wakeup_pending || s_xiaole_ctx.wakeup_posting) {
+        spin_unlock(&s_xiaole_stop_lock);
         return;
     }
+    const uint32_t generation = s_xiaole_ctx.listening_generation;
+    const uint32_t instance = s_encoder_instance;
+    s_xiaole_ctx.wakeup_posting = 1U;
+    s_xiaole_ctx.wakeup_callback_ms = (uint32_t)timer_get_ms();
+    spin_unlock(&s_xiaole_stop_lock);
 
-    s_xiaole_ctx.wakeup_pending = 1U;
-    (void)xiaole_wakeup_post_cmd(XIAOLE_CMD_WAKEUP, generation);
+    const d_err_t result = xiaole_wakeup_post_cmd(XIAOLE_CMD_WAKEUP, generation);
+    spin_lock(&s_xiaole_stop_lock);
+    if (result != D_OK) s_xiaole_ctx.wakeup_post_failures++;
+    if (s_xiaole_ctx.wakeup_posting && instance == s_encoder_instance) {
+        s_xiaole_ctx.wakeup_posting = 0U;
+        s_xiaole_ctx.wakeup_pending = result == D_OK && !s_xiaole_ctx.encoder_fault;
+        if (!s_xiaole_ctx.wakeup_pending) s_xiaole_ctx.wakeup_callback_ms = 0U;
+    }
+    spin_unlock(&s_xiaole_stop_lock);
 }
 
 /**
@@ -177,23 +209,33 @@ static const struct audio_vfs_ops s_xiaole_enc_vfs_ops = {
 };
 
 /**
- * @brief 将编码器错误转换为小乐错误事件。
- * @param[in] priv 兼容上下文，本实现不使用。
- * @param[in] argc SDK 参数数量，当前未用于长度校验。
- * @param[in] argv 事件数组；为空时忽略。
+ * @brief 锁存当前编码器故障并唤醒资源所有者，同一故障只投递一次。
+ * @param[in] priv 注册时按值传递的编码器实例编号。
+ * @param[in] argc SDK 事件参数数量。
+ * @param[in] argv 回调期间借用的事件数组，首项为事件类型。
+ * @note 回调不关闭编码器。投递失败时工作任务按锁存恢复。
  */
 static void xiaole_enc_event_handler(void *priv, int argc, int *argv)
 {
-    (void)priv;
-    (void)argc;
-    if (argv == NULL) {
+    if (!argv || argc < 1 || argv[0] != AUDIO_SERVER_EVENT_ERR) return;
+    const uint32_t instance = (uint32_t)(uintptr_t)priv;
+    spin_lock(&s_xiaole_stop_lock);
+    if (!instance || instance != s_encoder_instance ||
+        (s_xiaole_ctx.state != XIAOLE_STATE_STARTING && s_xiaole_ctx.state != XIAOLE_STATE_LISTENING)) {
+        spin_unlock(&s_xiaole_stop_lock);
         return;
     }
-
-    if (argv[0] == AUDIO_SERVER_EVENT_ERR) {
-        LOGE(TAG, "enc event err");
-        d_event_post(EVT_XIAOLE_WAKEUP_ERROR, NULL, 0);
+    const uint8_t first = !s_xiaole_ctx.encoder_fault;
+    s_xiaole_ctx.encoder_fault = 1U;
+    s_xiaole_ctx.encoder_errors++;
+    spin_unlock(&s_xiaole_stop_lock);
+    if (!first) return;
+    if (xiaole_wakeup_post_cmd(XIAOLE_CMD_ENC_ERR, instance) != D_OK) {
+        spin_lock(&s_xiaole_stop_lock);
+        s_xiaole_ctx.recovery_post_failures++;
+        spin_unlock(&s_xiaole_stop_lock);
     }
+    d_event_post(EVT_XIAOLE_WAKEUP_ERROR, NULL, 0);
 }
 
 /**
@@ -212,7 +254,8 @@ static d_err_t xiaole_enc_open(void)
         return D_ERR_IO;
     }
 
-    server_register_event_handler(s_xiaole_ctx.enc_server, NULL, xiaole_enc_event_handler);
+    server_register_event_handler(s_xiaole_ctx.enc_server, (void *)(uintptr_t)s_encoder_instance,
+                                  xiaole_enc_event_handler);
     return D_OK;
 }
 
@@ -234,8 +277,11 @@ static d_err_t xiaole_enc_start_inner(uint32_t generation)
         s_xiaole_ctx.shutting_down) return D_ERR_BUSY;
 
     /* 重复 START 不能改写正在运行的监听会话代次。 */
+    spin_lock(&s_xiaole_stop_lock);
+    if (++s_encoder_instance == 0U) ++s_encoder_instance;
     s_xiaole_ctx.listening_generation = generation;
     s_xiaole_ctx.state = XIAOLE_STATE_STARTING;
+    spin_unlock(&s_xiaole_stop_lock);
     err = lx_aec_init(D_XIAOLE_MPO_DP, (void *)xiaole_wakeup_callback);
     if (err != 0) {
         LOGE(TAG, "lx init failed: %d", err);
@@ -272,8 +318,14 @@ static d_err_t xiaole_enc_start_inner(uint32_t generation)
         return D_ERR_IO;
     }
 
+    spin_lock(&s_xiaole_stop_lock);
+    if (s_xiaole_ctx.encoder_fault) {
+        spin_unlock(&s_xiaole_stop_lock);
+        return D_ERR_IO;
+    }
     s_xiaole_ctx.wakeup_pending = 0U;
     s_xiaole_ctx.state = XIAOLE_STATE_LISTENING;
+    spin_unlock(&s_xiaole_stop_lock);
     LOGI(TAG, "started mic=%u ref=%u sr=%u", (unsigned)D_XIAOLE_MIC_ADC_CHANNEL, (unsigned)D_XIAOLE_REF_ADC_CHANNEL, (unsigned)D_XIAOLE_SAMPLE_RATE);
     d_event_post(EVT_XIAOLE_WAKEUP_STARTED, NULL, 0);
     return D_OK;
@@ -294,8 +346,11 @@ static d_err_t xiaole_enc_stop_inner(void)
         return D_OK;
     }
 
+    spin_lock(&s_xiaole_stop_lock);
     s_xiaole_ctx.state = XIAOLE_STATE_STOPPING;
     s_xiaole_ctx.wakeup_pending = 0U;
+    s_xiaole_ctx.wakeup_posting = 0U;
+    spin_unlock(&s_xiaole_stop_lock);
     if (s_xiaole_ctx.algorithm_stop_failed) return D_ERR_IO;
     if (s_xiaole_ctx.enc_server != NULL) {
         req.enc.cmd = AUDIO_ENC_CLOSE;
@@ -318,42 +373,114 @@ static d_err_t xiaole_enc_stop_inner(void)
         }
         s_xiaole_ctx.algorithm_started = 0U;
     }
+    spin_lock(&s_xiaole_stop_lock);
+    s_xiaole_ctx.encoder_fault = 0U;
     s_xiaole_ctx.state = XIAOLE_STATE_STOPPED;
+    spin_unlock(&s_xiaole_stop_lock);
     d_event_post(EVT_XIAOLE_WAKEUP_STOPPED, NULL, 0);
     LOGI(TAG, "stopped; library buffers released after worker exit: %u", (unsigned)released);
     return D_OK;
 }
 
 /**
+ * @brief 由工作任务接管当前故障，停止票据在途时交给对应的 STOP_ACK。
+ * @note 锁外执行同步关闭。关闭失败保留 STOPPING，由下一次显式停止或待机启动重试。
+ */
+static void xiaole_recover_encoder(void)
+{
+    spin_lock(&s_xiaole_stop_lock);
+    const uint8_t recover = s_xiaole_ctx.encoder_fault && !s_xiaole_stop.pending &&
+        !s_xiaole_ctx.shutting_down && !s_xiaole_ctx.algorithm_stop_failed &&
+        (s_xiaole_ctx.state == XIAOLE_STATE_LISTENING || s_xiaole_ctx.state == XIAOLE_STATE_STARTING);
+    const uint32_t errors = s_xiaole_ctx.encoder_errors;
+    const uint32_t missed = s_xiaole_ctx.recovery_post_failures;
+    spin_unlock(&s_xiaole_stop_lock);
+    if (!recover) return;
+    s_xiaole_ctx.stop_result = xiaole_enc_stop_inner();
+    LOGI(TAG, "encoder recovery errors=%u post_fail=%u rc=%d",
+         (unsigned)errors, (unsigned)missed, (int)s_xiaole_ctx.stop_result);
+}
+
+/**
  * @brief 顺序执行启动、停止、唤醒与退出命令。
  * @param[in] cmd XIAOLE_CMD_* 命令。
- * @param[in] generation 命令绑定的会话代次。
+ * @param[in] generation 监听代次、停止票据或编码器实例编号，按命令区分。
  * @note 唤醒先成功停止监听才发布 DETECTED；STOP_ACK 在执行后发布票据完成确认。
  */
 static void xiaole_handle_cmd(uint32_t cmd, uint32_t generation)
 {
     switch (cmd) {
-    case XIAOLE_CMD_START:
+    case XIAOLE_CMD_START: {
+        spin_lock(&s_xiaole_stop_lock);
+        const uint8_t skip_delay = s_xiaole_stop.pending || s_xiaole_ctx.shutting_down ||
+                                   s_xiaole_ctx.algorithm_stop_failed;
+        spin_unlock(&s_xiaole_stop_lock);
+        if (skip_delay) break;
+        /* 新待机请求只重试一次遗留的编码器关闭，成功后再复核停止票据。 */
+        if (s_xiaole_ctx.state == XIAOLE_STATE_STOPPING && s_xiaole_ctx.enc_server) {
+            s_xiaole_ctx.stop_result = xiaole_enc_stop_inner();
+            if (s_xiaole_ctx.stop_result != D_OK) break;
+        }
         os_time_dly(D_XIAOLE_START_DELAY_TICKS);
-        (void)xiaole_enc_start_inner(generation);
+        spin_lock(&s_xiaole_stop_lock);
+        const uint8_t can_start = !s_xiaole_stop.pending;
+        spin_unlock(&s_xiaole_stop_lock);
+        /* 若在解锁后才封闭，后面的 STOP_ACK 仍在同一任务内顺序排空本次打开。 */
+        if (can_start) (void)xiaole_enc_start_inner(generation);
         break;
+    }
     case XIAOLE_CMD_STOP:
         s_xiaole_ctx.stop_result = xiaole_enc_stop_inner();
         break;
-    case XIAOLE_CMD_STOP_ACK:
+    case XIAOLE_CMD_STOP_ACK: {
+        spin_lock(&s_xiaole_stop_lock);
+        const uint8_t can_complete = s_xiaole_stop.pending && generation == s_xiaole_stop.requested &&
+                                     generation != s_xiaole_stop.completed;
+        spin_unlock(&s_xiaole_stop_lock);
+        if (!can_complete) break;
         s_xiaole_ctx.stop_result = xiaole_enc_stop_inner();
-        d_audio_stop_ticket_complete(&s_xiaole_stop, s_xiaole_stop.requested);
+        spin_lock(&s_xiaole_stop_lock);
+        s_xiaole_ctx.checked_result = s_xiaole_ctx.stop_result;
+        d_audio_stop_ticket_complete(&s_xiaole_stop, generation);
+        spin_unlock(&s_xiaole_stop_lock);
         break;
-    case XIAOLE_CMD_WAKEUP:
-        if (s_xiaole_ctx.wakeup_pending != 0U && s_xiaole_ctx.state == XIAOLE_STATE_LISTENING &&
-            !s_xiaole_ctx.shutting_down && generation == s_xiaole_ctx.listening_generation) {
-            LOGI(TAG, "wakeup detected");
+    }
+    case XIAOLE_CMD_ENC_ERR:
+        /* 命令只负责唤醒；任务统一复核当前故障，迟到的旧命令不能关闭健康实例。 */
+        break;
+    case XIAOLE_CMD_WAKEUP: {
+        spin_lock(&s_xiaole_stop_lock);
+        const uint8_t detected = (s_xiaole_ctx.wakeup_pending || s_xiaole_ctx.wakeup_posting) &&
+            s_xiaole_ctx.state == XIAOLE_STATE_LISTENING && !s_xiaole_ctx.encoder_fault &&
+            !s_xiaole_ctx.shutting_down && !s_xiaole_stop.pending &&
+            generation == s_xiaole_ctx.listening_generation;
+        const uint32_t callback_ms = s_xiaole_ctx.wakeup_callback_ms;
+        if (detected) {
+            s_xiaole_ctx.state = XIAOLE_STATE_STOPPING;
+            s_xiaole_ctx.wakeup_posting = 0U;
+        }
+        spin_unlock(&s_xiaole_stop_lock);
+        if (detected) {
+            uint32_t worker_ms = (uint32_t)timer_get_ms();
+            uint32_t stop_start_ms;
+            uint32_t stopped_ms;
+
+            LOGI(TAG, "wakeup detected T1 gen=%u t_ms=%u T0_ms=%u cb_to_worker_ms=%u",
+                 (unsigned)generation, (unsigned)worker_ms, (unsigned)callback_ms,
+                 (unsigned)(worker_ms - callback_ms));
+            /* 仅计停止调用，排除前一条日志和后续事件投递。 */
+            stop_start_ms = (uint32_t)timer_get_ms();
             s_xiaole_ctx.stop_result = xiaole_enc_stop_inner();
+            stopped_ms = (uint32_t)timer_get_ms();
             if (s_xiaole_ctx.stop_result == D_OK)
                 d_event_post(EVT_XIAOLE_WAKEUP_DETECTED, &generation, sizeof(generation));
             else d_event_post(EVT_XIAOLE_WAKEUP_ERROR, NULL, 0);
+            LOGI(TAG, "T2 stop gen=%u t_ms=%u elapsed_ms=%u rc=%d",
+                 (unsigned)generation, (unsigned)stopped_ms,
+                 (unsigned)(stopped_ms - stop_start_ms), (int)s_xiaole_ctx.stop_result);
         }
         break;
+    }
     case XIAOLE_CMD_EXIT:
         s_xiaole_ctx.stop_result = xiaole_enc_stop_inner();
         if (s_xiaole_ctx.stop_result == D_OK) s_xiaole_ctx.exit_req = 1U;
@@ -376,11 +503,13 @@ static void xiaole_wakeup_task(void *priv)
     (void)priv;
     LOGI(TAG, "task start");
     while (s_xiaole_ctx.exit_req == 0U) {
-        err = os_taskq_pend("taskq", msg, ARRAY_SIZE(msg));
+        /* 满队时也要复核故障锁存，覆盖队内仅有 SDK 内部事件的情况。 */
+        err = __os_taskq_pend(msg, ARRAY_SIZE(msg), XIAOLE_FAULT_POLL_TICKS);
         if ((err == OS_TASKQ) && (msg[0] == Q_USER)) {
             cmd = (uint32_t)msg[1];
             xiaole_handle_cmd(cmd, (uint32_t)msg[2]);
         }
+        xiaole_recover_encoder();
     }
 
     xiaole_enc_stop_inner();
@@ -389,9 +518,9 @@ static void xiaole_wakeup_task(void *priv)
 }
 
 /**
- * @brief 向小乐工作队列提交命令与代次。
+ * @brief 向小乐工作队列提交命令与对应编号，回调命令的失败由调用方计数。
  * @param[in] cmd 目标命令。
- * @param[in] generation 命令绑定代次。
+ * @param[in] generation 命令对应的会话代次、停止票据或编码器实例编号。
  * @return 投递成功返回 D_OK；未初始化返回 D_ERR_NOT_READY；队列满返回 D_ERR_FULL。
  */
 static d_err_t xiaole_wakeup_post_cmd(uint32_t cmd, uint32_t generation)
@@ -401,7 +530,8 @@ static d_err_t xiaole_wakeup_post_cmd(uint32_t cmd, uint32_t generation)
     }
 
     if (os_taskq_post("xiaole_wakeup", 2, (int)cmd, (int)generation) != 0) {
-        LOGW(TAG, "post cmd failed: %u", (unsigned)cmd);
+        if (cmd != XIAOLE_CMD_WAKEUP && cmd != XIAOLE_CMD_ENC_ERR)
+            LOGW(TAG, "post cmd failed: %u", (unsigned)cmd);
         return D_ERR_FULL;
     }
     return D_OK;
@@ -438,7 +568,9 @@ void xiaole_wakeup_deinit(void)
         return;
     }
 
+    spin_lock(&s_xiaole_stop_lock);
     s_xiaole_ctx.shutting_down = 1U;
+    spin_unlock(&s_xiaole_stop_lock);
     if (xiaole_wakeup_stop_wait(2000U) != D_OK ||
         xiaole_wakeup_post_cmd(XIAOLE_CMD_EXIT, 0U) != D_OK) {
         LOGE(TAG, "deinit incomplete; keeping worker and resources");
@@ -448,8 +580,10 @@ void xiaole_wakeup_deinit(void)
         thread_kill(&s_xiaole_ctx.task_pid, KILL_WAIT);
         s_xiaole_ctx.task_pid = 0;
     }
-    memset(&s_xiaole_stop, 0, sizeof(s_xiaole_stop));
+    spin_lock(&s_xiaole_stop_lock);
+    /* 保留递增编号，重新初始化后到达的旧轮询不能命中新事务。 */
     memset(&s_xiaole_ctx, 0, sizeof(s_xiaole_ctx));
+    spin_unlock(&s_xiaole_stop_lock);
 }
 
 /**
@@ -457,8 +591,19 @@ void xiaole_wakeup_deinit(void)
  */
 d_err_t xiaole_wakeup_start(uint32_t generation)
 {
-    if (s_xiaole_ctx.shutting_down || s_xiaole_ctx.algorithm_stop_failed) return D_ERR_BUSY;
-    return xiaole_wakeup_post_cmd(XIAOLE_CMD_START, generation);
+    spin_lock(&s_xiaole_stop_lock);
+    if (s_xiaole_ctx.shutting_down || s_xiaole_ctx.algorithm_stop_failed ||
+        s_xiaole_stop.pending || s_xiaole_ctx.is_start_posting) {
+        spin_unlock(&s_xiaole_stop_lock);
+        return D_ERR_BUSY;
+    }
+    s_xiaole_ctx.is_start_posting = 1U;
+    spin_unlock(&s_xiaole_stop_lock);
+    const d_err_t result = xiaole_wakeup_post_cmd(XIAOLE_CMD_START, generation);
+    spin_lock(&s_xiaole_stop_lock);
+    s_xiaole_ctx.is_start_posting = 0U;
+    spin_unlock(&s_xiaole_stop_lock);
+    return result;
 }
 
 /**
@@ -469,27 +614,74 @@ d_err_t xiaole_wakeup_stop(void)
     return xiaole_wakeup_post_cmd(XIAOLE_CMD_STOP, 0U);
 }
 
-/**
- * @brief 后台提交或加入唯一停止请求，并等待完成确认；完整合同见 xiaole_wakeup.h。
- */
+/** @brief 先封闭新启动，再在锁外按原编号投递停止命令；完整合同见 xiaole_wakeup.h。 */
+d_err_t xiaole_wakeup_stop_begin(uint32_t *ticket)
+{
+    if (!ticket) return D_ERR_INVALID_ARG;
+    *ticket = 0U;
+    spin_lock(&s_xiaole_stop_lock);
+    if (!s_xiaole_ctx.is_initialized) {
+        spin_unlock(&s_xiaole_stop_lock);
+        return D_ERR_NOT_READY;
+    }
+    const uint32_t sequence = d_audio_stop_ticket_begin(&s_xiaole_stop);
+    if (s_xiaole_ctx.is_start_posting || s_xiaole_ctx.is_stop_posting) {
+        spin_unlock(&s_xiaole_stop_lock);
+        return D_ERR_BUSY;
+    }
+    if (s_xiaole_stop.submitted) {
+        *ticket = sequence;
+        spin_unlock(&s_xiaole_stop_lock);
+        return D_OK;
+    }
+    s_xiaole_ctx.is_stop_posting = 1U;
+    spin_unlock(&s_xiaole_stop_lock);
+    const d_err_t result = xiaole_wakeup_post_cmd(XIAOLE_CMD_STOP_ACK, sequence);
+    spin_lock(&s_xiaole_stop_lock);
+    s_xiaole_ctx.is_stop_posting = 0U;
+    if (result == D_OK) {
+        d_audio_stop_ticket_submitted(&s_xiaole_stop);
+        *ticket = sequence;
+    }
+    spin_unlock(&s_xiaole_stop_lock);
+    return result;
+}
+
+/** @brief 在同一临界区结算匹配票据与停麦结果；完整合同见 xiaole_wakeup.h。 */
+d_err_t xiaole_wakeup_stop_poll(uint32_t ticket, uint8_t *ready)
+{
+    if (!ready) return D_ERR_INVALID_ARG;
+    *ready = 0U;
+    if (!ticket) return D_ERR_INVALID_ARG;
+    d_err_t result = D_OK;
+    spin_lock(&s_xiaole_stop_lock);
+    if (!s_xiaole_stop.pending || ticket != s_xiaole_stop.requested) {
+        result = D_ERR_NOT_FOUND;
+    } else if (d_audio_stop_ticket_ready(&s_xiaole_stop)) {
+        result = s_xiaole_ctx.checked_result;
+        *ready = result == D_OK;
+        d_audio_stop_ticket_finish(&s_xiaole_stop);
+    }
+    spin_unlock(&s_xiaole_stop_lock);
+    return result;
+}
+
+/** @brief 后台等待同一停止事务，超时后保留票据；完整合同见 xiaole_wakeup.h。 */
 d_err_t xiaole_wakeup_stop_wait(uint32_t timeout_ms)
 {
-    uint32_t start_ms;
-    d_err_t result;
-
+    uint32_t ticket = 0U;
+    uint8_t ready;
     if (!s_xiaole_ctx.is_initialized) return D_OK;
     if (!timeout_ms) return D_ERR_INVALID_ARG;
-    (void)d_audio_stop_ticket_begin(&s_xiaole_stop);
-    if (!s_xiaole_stop.submitted) {
-        result = xiaole_wakeup_post_cmd(XIAOLE_CMD_STOP_ACK, 0U);
-        if (result != D_OK) return result;
-        d_audio_stop_ticket_submitted(&s_xiaole_stop);
-    }
-    start_ms = timer_get_ms();
+    const uint32_t start_ms = timer_get_ms();
     do {
-        if (d_audio_stop_ticket_ready(&s_xiaole_stop)) {
-            d_audio_stop_ticket_finish(&s_xiaole_stop);
-            return s_xiaole_ctx.stop_result;
+        if (!ticket) {
+            d_err_t result = xiaole_wakeup_stop_begin(&ticket);
+            if (result != D_OK && result != D_ERR_BUSY) return result;
+        }
+        if (ticket) {
+            d_err_t result = xiaole_wakeup_stop_poll(ticket, &ready);
+            if (result != D_OK || ready) return result;
         }
         os_time_dly(1);
     } while ((uint32_t)(timer_get_ms() - start_ms) < timeout_ms);
@@ -497,15 +689,15 @@ d_err_t xiaole_wakeup_stop_wait(uint32_t timeout_ms)
 }
 
 /**
- * @brief 读取监听是否处于 STARTING 或 LISTENING；完整合同见 xiaole_wakeup.h。
+ * @brief 核对监听阶段和编码器故障锁存；完整合同见 xiaole_wakeup.h。
  */
 int xiaole_wakeup_is_running(void)
 {
-    if ((s_xiaole_ctx.state == XIAOLE_STATE_STARTING) ||
-        (s_xiaole_ctx.state == XIAOLE_STATE_LISTENING)) {
-        return 1;
-    }
-    return 0;
+    spin_lock(&s_xiaole_stop_lock);
+    const int running = !s_xiaole_ctx.encoder_fault &&
+        (s_xiaole_ctx.state == XIAOLE_STATE_STARTING || s_xiaole_ctx.state == XIAOLE_STATE_LISTENING);
+    spin_unlock(&s_xiaole_stop_lock);
+    return running;
 }
 
 #endif /* D_FEATURE_XIAOLE_WAKEUP */

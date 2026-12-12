@@ -19,6 +19,8 @@ typedef int (*qwen_net_admission_fn)(uint32_t generation);
 d_err_t qwen_net_prepare(qwen_net_event_cb_t event_cb);
 /**
  * @brief 必要时注册设备，然后获取或更新令牌。
+ * @param[in] generation 取得准备占用时的会话代次。
+ * @param[in] admission 发送前复核准入的非空回调，调用期间有效。
  * @return 认证完成返回 D_OK；未准备或清理故障返回 D_ERR_NOT_READY；其余为 SDK、HTTP 或存盘错误。
  * @note 由生命周期工作任务持有准入后调用，包含同步网络与 VM 操作。
  */
@@ -29,7 +31,7 @@ d_err_t qwen_net_sync_auth(uint32_t generation, qwen_net_admission_fn admission)
  */
 void qwen_net_deinit(void);
 /**
- * @brief 受检清理 SDK 并只在成功后清除准备和令牌期限状态。
+ * @brief 先撤销取票时间记录，再受检清理 SDK，成功后清除准备和令牌期限状态。
  * @return 已未准备或清理成功返回 D_OK；SDK 清理失败返回映射错误并锁存，后续返回 D_ERR_IO。
  * @note 失败时保留准备事实，不能继续开始或声称底层资源已释放。
  */
@@ -56,7 +58,17 @@ int qwen_net_is_token_valid(void);
  */
 int qwen_net_is_token_refresh_needed(void);
 
-/** @brief 当前半托管响应只提供 SDK 可查询的加密期限；下次新建会话前需要重新取票。 */
+/**
+ * @brief 读取当前 SDK 实例最近一次成功取票后的单调毫秒数。
+ * @return 无有效取票记录、已清理或清理失败时返回 UINT32_MAX。
+ * @note 仅生命周期工作任务访问。该值约束待机转交，仍须另行检查 SDK 有效性和提前刷新期限。
+ */
+uint32_t qwen_net_token_age_ms(void);
+
+/**
+ * @brief 查询半托管令牌是否只有 SDK 内部的加密期限。
+ * @return 未提供明文期限且实例可用时返回非零。
+ */
 int qwen_net_is_token_expiry_unknown(void);
 
 #endif

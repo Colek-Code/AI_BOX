@@ -29,13 +29,15 @@ void product_ui_ai_chat_describe(const qwen_service_snapshot_t *snapshot,
         controls->status = "已就绪，等待开始";
         break;
     case QWEN_SESSION_STARTING:
-        controls->status = "正在启动对话";
+        controls->status = (snapshot->capture_buffering || snapshot->capture_ready) ?
+            "正在聆听" : snapshot->capture_repeat ? "连接后请再问一次" : "正在启动对话";
         controls->button = "取消";
         controls->action = PRODUCT_AI_ACTION_STOP;
         controls->enabled = snapshot->session.can_stop;
         break;
     case QWEN_SESSION_ACTIVE:
-        controls->status = snapshot->state == QWEN_STATE_LISTENING ? "正在聆听" :
+        controls->status = snapshot->capture_buffering ||
+            (snapshot->state == QWEN_STATE_LISTENING && snapshot->capture_ready) ? "正在聆听" :
             snapshot->state == QWEN_STATE_THINKING ? "正在思考" :
             snapshot->state == QWEN_STATE_PLAYING ? "正在播报" : "对话已连接";
         if (snapshot->tool.notice == QWEN_TOOL_NOTICE_EXECUTING)

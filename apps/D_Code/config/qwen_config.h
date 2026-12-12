@@ -89,7 +89,9 @@
 #if D_QWEN_DEVICE_NAME_USE_BT_MAC != 0 && D_QWEN_DEVICE_NAME_USE_BT_MAC != 1
 #error "D_QWEN_DEVICE_NAME_USE_BT_MAC must be 0 or 1"
 #endif
-#define D_QWEN_WSS_DIAG_ENABLE             1 // 临时诊断回答截断：记录 WSS 指定字段；实机定位完成后关闭。
+#ifndef D_QWEN_WSS_DIAG_ENABLE
+#define D_QWEN_WSS_DIAG_ENABLE             0 // 临时诊断回答截断：记录 WSS 指定字段；常规构建默认关闭。
+#endif
 #if D_QWEN_WSS_DIAG_ENABLE != 0 && D_QWEN_WSS_DIAG_ENABLE != 1
 #error "D_QWEN_WSS_DIAG_ENABLE must be 0 or 1"
 #endif
@@ -97,6 +99,18 @@
 #define D_QWEN_DIALOG_MODE_PUSH2TALK        0U
 #define D_QWEN_DIALOG_MODE_DUPLEX           1U
 #define D_QWEN_DIALOG_MODE                  D_QWEN_DIALOG_MODE_DUPLEX
+
+/* 仅产品双工默认跳过启动欢迎语。显式设为 1 可对照原流程，空闲告别独立。 */
+#ifndef D_QWEN_CLOUD_GREETING_ENABLE
+#if (D_UI_TARGET == D_UI_PRODUCT) && (D_QWEN_DIALOG_MODE == D_QWEN_DIALOG_MODE_DUPLEX)
+#define D_QWEN_CLOUD_GREETING_ENABLE 0
+#else
+#define D_QWEN_CLOUD_GREETING_ENABLE 1
+#endif
+#endif
+#if (D_QWEN_CLOUD_GREETING_ENABLE != 0) && (D_QWEN_CLOUD_GREETING_ENABLE != 1)
+#error "D_QWEN_CLOUD_GREETING_ENABLE 必须为 0 或 1"
+#endif
 
 /* Product UI 等待按钮、唤醒或按键启动；旧界面仍按原策略自动开始。 */
 #define D_QWEN_SESSION_START_AUTO           0U
@@ -185,6 +199,28 @@
 #define D_QWEN_IDLE_GOODBYE_TIMEOUT_MS      8000U
 
 #endif /* D_FEATURE_QWEN */
+
+/** 待机票据转交的单调年龄上限。等于上限即过期，零可关闭待机复用。 */
+#ifndef D_QWEN_STANDBY_TOKEN_MAX_AGE_MS
+#define D_QWEN_STANDBY_TOKEN_MAX_AGE_MS 60000U
+#endif
+#if D_QWEN_STANDBY_TOKEN_MAX_AGE_MS < 0 || D_QWEN_STANDBY_TOKEN_MAX_AGE_MS > 0x7FFFFFFFU
+#error "D_QWEN_STANDBY_TOKEN_MAX_AGE_MS 超出单调时钟安全范围"
+#endif
+
+/* 本地提示能力在后续功能解析中确定，使用处再展开默认条件。 */
+#ifndef D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+#define D_QWEN_WAKEUP_LOCAL_CUE_ENABLE (D_FEATURE_XIAOLE_WAKEUP&&D_LOCAL_PROMPT_ENABLE&&(D_UI_TARGET==D_UI_PRODUCT))
+#endif
+/** 仅产品双工的离线语音唤醒允许在网络准备期间捕获固定帧。 */
+#define D_QWEN_WAKEUP_PREROLL_ENABLE \
+    (D_QWEN_WAKEUP_LOCAL_CUE_ENABLE && D_LOCAL_PROMPT_ENABLE && D_FEATURE_XIAOLE_WAKEUP && \
+     D_UI_TARGET == D_UI_PRODUCT && D_QWEN_DIALOG_MODE == D_QWEN_DIALOG_MODE_DUPLEX && \
+     D_QWEN_US_AUDIO_FORMAT == D_QWEN_AUDIO_FORMAT_RAW_OPUS)
+
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE != 0 && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE != 1
+#error "D_QWEN_WAKEUP_LOCAL_CUE_ENABLE 必须为 0 或 1"
+#endif
 
 #if D_FEATURE_XIAOLE_WAKEUP
 #define D_XIAOLE_REF_ADC_CHANNEL            0U

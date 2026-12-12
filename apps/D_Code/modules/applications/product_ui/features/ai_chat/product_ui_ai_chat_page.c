@@ -81,6 +81,9 @@ static int product_ai_controls_create(void)
  */
 static const char *product_ai_caption(void)
 {
+    if (s_ai_page.controls.service.capture_repeat &&
+        (s_ai_page.controls.service.capture_ready || s_ai_page.controls.service.capture_buffering))
+        return "请再问一次";
     if (s_ai_page.text.init_result != D_OK) return "字幕暂不可用";
     if (!s_ai_page.text.revision) return "等待回复";
     if (s_ai_page.text.is_clipped) return "已达显示上限";

@@ -3,6 +3,11 @@
 #define D_LOCAL_PROMPT_DECODER_H
 #include "framework/d_error.h"
 #include <stdint.h>
+
+/** 单次提醒、循环闹铃和单次唤醒分别选择独立的读流策略。 */
+#define D_PROMPT_PCM_ONCE 0U
+#define D_PROMPT_PCM_REPEAT 1U
+#define D_PROMPT_PCM_WAKEUP 2U
 /**
  * @brief 以单次模式打开并启动提示音解码。
  * @param[in] generation 非零播放代次。
@@ -23,12 +28,13 @@ d_err_t d_local_prompt_decoder_start_alarm(uint32_t generation, uint8_t volume);
  * @brief 在 OPEN 后、START 前再次核实播放所有者。
  * @param[in] generation 非零播放代次。
  * @param[in] volume 0～100 的音量。
- * @param[in] repeating 非零表示以带静音间隔的循环 PCM 播放。
+ * @param[in] pattern 唤醒使用 16 kHz 单次波形，其他提示音为 8 kHz，仅闹铃按静音间隔循环。
  * @param[in] permit_start 可选启动准入回调；传入当前代次。
  * @return D_OK 表示 START 成功；检查回调拒绝时透传其错误，其余返回占用、内存或 I/O 错误。
- * @note 由 local_prompt 任务串行调用；准入失败或 START 失败时可能保留已打开的服务，调用方必须检查 stop 的结果。
+ * @note 提示音任务串行调用，OPEN 和 START 均可能阻塞。准入或启动失败仍需受检停止。
+ *       START 返回仅确认请求结果，调用方须复核在途取消，物理出声需另行测量。
  */
-d_err_t d_local_prompt_decoder_start_checked(uint32_t generation, uint8_t volume, uint8_t repeating,
+d_err_t d_local_prompt_decoder_start_checked(uint32_t generation, uint8_t volume, uint8_t pattern,
     d_err_t (*permit_start)(uint32_t generation));
 /**
  * @brief 停止已打开的解码器并关闭服务。

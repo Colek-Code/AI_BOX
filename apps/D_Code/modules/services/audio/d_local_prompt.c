@@ -4,6 +4,9 @@
 #include "d_local_prompt.h"
 #include "d_local_prompt_decoder.h"
 #include "d_device_volume.h"
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+#include "framework/d_log.h"
+#endif
 #include "system/includes.h"
 #include "os/os_api.h"
 #include "system/spinlock.h"
@@ -32,6 +35,8 @@ typedef struct {
     uint8_t attempted;
     uint8_t stop_requested;
     uint8_t stop_failed;
+    uint8_t wake_stop_retry;    /**< 本次显式重试待执行或执行中，完成前保留失败标记。 */
+    uint8_t wake_stop_reported; /**< 当前停止错误已通过同票据关闭接口返回。 */
     uint8_t volume_expired;
     uint8_t volume_is_alert;
     uint8_t alert_volume;
@@ -103,6 +108,167 @@ static void d_local_prompt_wake(void)
     /* 队列满不丢弃意图，20 ms 任务队列超时会继续核对状态。 */
     if (s_prompt.state.ready) (void)os_taskq_post("local_prompt", 1, 1);
 }
+
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+static struct {
+    uint32_t ticket;
+    uint32_t created_ms;
+    uint8_t (*valid)(uint32_t);
+    uint8_t pending;
+    uint8_t sealed;
+    uint8_t starting;      /**< OPEN 后已授权同步 START，调用尚未返回。 */
+    uint8_t volume;
+    uint32_t released_ms; /**< 本票据完成释放或确认跳过的 T7 时刻。 */
+    uint32_t submitted_ms; /**< 同步 START 的提交时刻，跨毫秒回绕按无符号差值计算。 */
+} s_wakeup;
+
+/**
+ * @brief 查询待处理命令或已保留的解码器。
+ * @return 持有提示音锁时，排队、打开、播放、停止及失败保留均返回非零。
+ */
+static uint8_t d_local_prompt_wakeup_busy_locked(void)
+{
+    return s_wakeup.pending || (s_prompt.decoder_owned && s_prompt.active_source == D_LOCAL_PROMPT_WAKEUP);
+}
+
+/** @brief 在提示音锁内撤销排队及打开许可，保留 STOP 失败证据。 */
+static void d_local_prompt_wakeup_revoke_locked(void)
+{
+    s_wakeup.sealed = 1U;
+    if (s_prompt.decoder_owned && s_prompt.active_source == D_LOCAL_PROMPT_WAKEUP)
+        s_prompt.stop_requested = 1U;
+}
+
+/**
+ * @brief 检查唯一授权的前台位、告警优先级和媒体音量事务。
+ * @return 仅在提示音锁内调用，前台独占且允许起播时返回非零。
+ */
+static uint8_t d_local_prompt_wakeup_allowed_locked(void)
+{
+    return s_prompt.state.ready && !s_prompt.state.quiescing && s_foreground_holds == 1U &&
+           !s_sources[D_LOCAL_PROMPT_ALARM].wanted && !s_alert_owner.token &&
+           !s_prompt.stop_failed && s_prompt.media_volume_error == D_OK &&
+           s_prompt.volume_request == s_prompt.volume_completed;
+}
+
+/**
+ * @brief 在提示音锁外读取媒体后端已确认的音量。
+ * @return 静音、正在调整或后端不可用时返回零。
+ */
+static uint8_t d_local_prompt_wakeup_volume(void)
+{
+    d_device_volume_snapshot_t volume;
+    d_device_volume_get_snapshot(&volume);
+    if (!volume.can_request || !volume.is_confirmed || volume.is_pending || volume.is_in_progress)
+        return 0U;
+    return volume.volume_percent;
+}
+
+/** @brief 在前台交接完成后消费一次短音票据，完整合同见 d_local_prompt.h。 */
+d_err_t d_local_prompt_wakeup_submit(uint32_t ticket, uint32_t created_ms, uint8_t (*valid)(uint32_t))
+{
+    uint8_t volume;
+    d_err_t result = D_OK;
+    if (!ticket || !valid) return D_ERR_INVALID_ARG;
+    volume = d_local_prompt_wakeup_volume();
+    if (!valid(ticket)) return D_ERR_BUSY;
+    spin_lock(&s_prompt_lock);
+    if (d_local_prompt_wakeup_busy_locked() ||
+        (s_wakeup.ticket && !d_local_prompt_after(ticket, s_wakeup.ticket))) {
+        spin_unlock(&s_prompt_lock);
+        return D_ERR_BUSY;
+    }
+    s_wakeup.ticket = ticket;
+    if (!volume) result = D_ERR_NOT_READY;
+    else if (!d_local_prompt_wakeup_allowed_locked() || s_prompt.decoder_owned) result = D_ERR_BUSY;
+    else if ((uint32_t)(timer_get_ms() - created_ms) >= D_LOCAL_PROMPT_WAKEUP_WINDOW_MS) result = D_ERR_TIMEOUT;
+    uint32_t now_ms = timer_get_ms();
+    s_wakeup.released_ms = result == D_OK ? 0U : now_ms;
+    if (result == D_OK) {
+        s_wakeup.volume = volume;
+        s_wakeup.created_ms = created_ms;
+        s_wakeup.valid = valid;
+        s_wakeup.sealed = 0U;
+        s_wakeup.pending = 1U;
+    }
+    spin_unlock(&s_prompt_lock);
+    if (result == D_OK) d_local_prompt_wake();
+    else LOGI("PROMPT", "T7 skipped ticket=%u t_ms=%u rc=%d", (unsigned)ticket, (unsigned)now_ms, result);
+    return result;
+}
+
+/** @brief 封闭启动后等待同一工作任务收尾，完整合同见 d_local_prompt.h。 */
+d_err_t d_local_prompt_wakeup_close(uint32_t ticket, uint8_t cancel, uint32_t timeout_ms)
+{
+    uint32_t start = timer_get_ms();
+    spin_lock(&s_prompt_lock);
+    if (ticket && ticket == s_wakeup.ticket) {
+        s_wakeup.sealed = 1U;
+        if (cancel) d_local_prompt_wakeup_revoke_locked();
+        /* 同一轮等待只观察结果。下一次带票据的显式等待才允许再试一次。 */
+        if (timeout_ms && s_prompt.decoder_owned && s_prompt.active_source == D_LOCAL_PROMPT_WAKEUP &&
+            s_prompt.stop_failed && s_prompt.wake_stop_reported) {
+            s_prompt.wake_stop_retry = 1U;
+            s_prompt.stop_requested = 1U;
+        }
+    }
+    spin_unlock(&s_prompt_lock);
+    if (ticket) d_local_prompt_wake();
+    for (;;) {
+        uint8_t busy, failed;
+        spin_lock(&s_prompt_lock);
+        busy = d_local_prompt_wakeup_busy_locked();
+        failed = s_prompt.stop_failed && !s_prompt.wake_stop_retry;
+        if (busy && failed && ticket && ticket == s_wakeup.ticket && timeout_ms)
+            s_prompt.wake_stop_reported = 1U;
+        spin_unlock(&s_prompt_lock);
+        if (!busy) return D_OK;
+        if (failed) return D_ERR_IO;
+        if ((uint32_t)(timer_get_ms() - start) >= timeout_ms) return D_ERR_TIMEOUT;
+        os_time_dly(1);
+    }
+}
+
+/**
+ * @brief 在提交 OPEN 前及 OPEN 返回后核对本次启动权限。
+ * @param[in] generation 已独占解码器的播放代次。
+ * @param[in] submit 非零表示本次检查是同步 START 的最终准入点。
+ * @return 仍允许播放返回 D_OK，过期或已撤销则交还已打开的解码器。
+ */
+static d_err_t d_local_prompt_wakeup_check(uint32_t generation, uint8_t submit)
+{
+    uint8_t allowed = s_wakeup.valid(s_wakeup.ticket) &&
+                      d_local_prompt_wakeup_volume() == s_wakeup.volume;
+    spin_lock(&s_prompt_lock);
+    uint32_t now_ms = timer_get_ms();
+    allowed = allowed && d_local_prompt_wakeup_allowed_locked() && !s_wakeup.sealed &&
+              !s_prompt.stop_requested && generation == s_prompt.state.generation &&
+              (uint32_t)(now_ms - s_wakeup.created_ms) < D_LOCAL_PROMPT_WAKEUP_WINDOW_MS;
+    if (allowed && submit) {
+        s_wakeup.starting = 1U;
+        s_wakeup.submitted_ms = now_ms;
+        s_prompt.started_ms = s_wakeup.submitted_ms;
+    }
+    spin_unlock(&s_prompt_lock);
+    return allowed ? D_OK : D_ERR_BUSY;
+}
+
+/**
+ * @brief OPEN 后锁定本次启动资格并记录同步请求边界。
+ * @param[in] generation 当前解码器代次。
+ * @return 授权成功返回 D_OK，撤销、过期或音量变化返回 D_ERR_BUSY。
+ * @note 授权后发生的取消由提示音任务在 START 返回时收尾，期间继续持有解码器。
+ */
+static d_err_t d_local_prompt_wakeup_permit(uint32_t generation)
+{
+    d_err_t result = d_local_prompt_wakeup_check(generation, 0U);
+    if (result != D_OK) return result;
+    LOGI("PROMPT", "T5 start_submit ticket=%u gen=%u t_ms=%u pending_final_check=1", (unsigned)s_wakeup.ticket,
+         (unsigned)generation, (unsigned)timer_get_ms());
+    /* 日志输出也可能阻塞，输出后再判时效并从实际提交点计时。 */
+    return d_local_prompt_wakeup_check(generation, 1U);
+}
+#endif
 
 /**
  * @brief 在锁外执行已注册的前台忙碌探针。
@@ -187,6 +353,67 @@ static void d_local_prompt_start_completed(uint32_t generation, d_err_t result)
     spin_unlock(&s_prompt_lock);
 }
 
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+/** @brief 提示音任务原子地将排队占用移交给解码器，锁外执行硬件调用和资格查询。 */
+static void d_local_prompt_process_wakeup(void)
+{
+    uint32_t generation, ticket;
+    d_err_t result;
+    spin_lock(&s_prompt_lock);
+    if (!s_wakeup.pending) {
+        uint8_t active = s_prompt.decoder_owned && s_prompt.active_source == D_LOCAL_PROMPT_WAKEUP;
+        spin_unlock(&s_prompt_lock);
+        if (active && !s_wakeup.valid(s_wakeup.ticket)) {
+            spin_lock(&s_prompt_lock);
+            d_local_prompt_wakeup_revoke_locked();
+            spin_unlock(&s_prompt_lock);
+        }
+        return;
+    }
+    ticket = s_wakeup.ticket;
+    s_wakeup.pending = 0U;
+    if (s_wakeup.sealed || !d_local_prompt_wakeup_allowed_locked() || s_prompt.decoder_owned ||
+        (uint32_t)(timer_get_ms() - s_wakeup.created_ms) >= D_LOCAL_PROMPT_WAKEUP_WINDOW_MS) {
+        uint32_t skipped_ms = timer_get_ms();
+        s_wakeup.released_ms = skipped_ms;
+        spin_unlock(&s_prompt_lock);
+        LOGI("PROMPT", "T7 skipped ticket=%u t_ms=%u reason=revoked_or_expired",
+             (unsigned)ticket, (unsigned)skipped_ms);
+        return;
+    }
+    if (++s_prompt.state.generation == 0U) ++s_prompt.state.generation;
+    generation = s_prompt.state.generation;
+    s_prompt.active_source = D_LOCAL_PROMPT_WAKEUP;
+    s_prompt.decoder_owned = 1U;
+    s_prompt.decoder_started = 0U;
+    s_prompt.stop_requested = 0U;
+    spin_unlock(&s_prompt_lock);
+
+    result = d_local_prompt_wakeup_check(generation, 0U);
+    if (result == D_OK)
+        result = d_local_prompt_decoder_start_checked(generation, s_wakeup.volume,
+                                                       D_PROMPT_PCM_WAKEUP, d_local_prompt_wakeup_permit);
+    uint32_t ack_ms = timer_get_ms();
+    /* 同步调用可能跨越整段短音。返回后不再套用提交期限，须重新确认占用与静音。 */
+    uint8_t valid = result == D_OK && s_wakeup.valid(ticket) &&
+                    d_local_prompt_wakeup_volume() == s_wakeup.volume;
+    spin_lock(&s_prompt_lock);
+    uint8_t submitted = s_wakeup.starting;
+    s_wakeup.starting = 0U;
+    if (!valid || !d_local_prompt_wakeup_allowed_locked()) s_prompt.stop_requested = 1U;
+    s_prompt.decoder_started = result == D_OK && !s_prompt.stop_requested;
+    spin_unlock(&s_prompt_lock);
+    if (submitted) {
+        LOGI("PROMPT", "T5 start_ack ticket=%u gen=%u t_ms=%u submit_ms=%u start_cost_ms=%u rc=%d",
+             (unsigned)ticket, (unsigned)generation, (unsigned)ack_ms,
+             (unsigned)s_wakeup.submitted_ms, (unsigned)(ack_ms - s_wakeup.submitted_ms), result);
+    } else {
+        LOGI("PROMPT", "T5 start_skipped ticket=%u gen=%u t_ms=%u start_sent=0 rc=%d",
+             (unsigned)ticket, (unsigned)generation, (unsigned)ack_ms, result);
+    }
+}
+#endif
+
 /**
  * @brief 按取消、前台占用、期限或解码事件执行受检停止。
  * @note STOP 失败保留 decoder_owned 并发布错误；清理成功只证明静音，不证明播放成功。
@@ -196,29 +423,47 @@ static void d_local_prompt_process_stop(void)
     uint8_t stop;
     d_err_t result;
     spin_lock(&s_prompt_lock);
-    stop = s_prompt.decoder_owned && !s_prompt.stop_failed &&
-        (s_prompt.stop_requested || (s_prompt.state.foreground && s_prompt.active_source != D_LOCAL_PROMPT_ALARM) ||
+    stop = s_prompt.decoder_owned && (!s_prompt.stop_failed || s_prompt.wake_stop_retry) &&
+        (s_prompt.stop_requested || (s_prompt.state.foreground && s_prompt.active_source != D_LOCAL_PROMPT_ALARM &&
+         s_prompt.active_source != D_LOCAL_PROMPT_WAKEUP) ||
          s_prompt.state.quiescing || (uint32_t)((uint32_t)timer_get_ms() - s_prompt.started_ms) >=
          (s_prompt.active_source == D_LOCAL_PROMPT_ALARM ? D_LOCAL_PROMPT_ALARM_MS : D_LOCAL_PROMPT_STOP_MS));
     spin_unlock(&s_prompt_lock);
     if (!stop && !d_local_prompt_decoder_finished()) return;
     spin_lock(&s_prompt_lock);
-    stop = s_prompt.decoder_owned && !s_prompt.stop_failed;
+    stop = s_prompt.decoder_owned && (!s_prompt.stop_failed || s_prompt.wake_stop_retry);
     spin_unlock(&s_prompt_lock);
     if (!stop) return;
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+    uint32_t stop_ms = timer_get_ms();
+#endif
     result = d_local_prompt_decoder_stop();
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+    uint32_t done_ms = timer_get_ms();
+    if (s_prompt.active_source == D_LOCAL_PROMPT_WAKEUP) {
+        LOGI("PROMPT", "T7 %s ticket=%u gen=%u t_ms=%u stop_cost_ms=%u rc=%d",
+             result == D_OK ? "released" : "retained", (unsigned)s_wakeup.ticket,
+             (unsigned)s_prompt.state.generation, (unsigned)done_ms, (unsigned)(done_ms - stop_ms), result);
+    }
+#endif
     spin_lock(&s_prompt_lock);
     /* 清理成功只证明已静音，不证明播放过程成功。 */
     if (s_prompt.active_source == D_LOCAL_PROMPT_POMODORO) {
         if (result != D_OK) s_prompt.state.error = result;
         else if (d_local_prompt_decoder_result() != D_OK) s_prompt.state.error = d_local_prompt_decoder_result();
-    } else if (result != D_OK || d_local_prompt_decoder_result() != D_OK) {
+    } else if (s_prompt.active_source != D_LOCAL_PROMPT_WAKEUP &&
+               (result != D_OK || d_local_prompt_decoder_result() != D_OK)) {
         s_alert_owner.error = result != D_OK ? result : d_local_prompt_decoder_result();
         if (d_local_prompt_alert_request_current_locked(s_prompt.active_source))
             s_sources[s_prompt.active_source].error = s_alert_owner.error;
     }
     s_prompt.stop_failed = result != D_OK;
+    s_prompt.wake_stop_retry = 0U;
+    s_prompt.wake_stop_reported = 0U;
     if (result == D_OK) {
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+        if (s_prompt.active_source == D_LOCAL_PROMPT_WAKEUP) s_wakeup.released_ms = done_ms;
+#endif
         s_prompt.decoder_owned = 0U;
         s_prompt.decoder_started = 0U;
         s_prompt.stop_requested = 0U;
@@ -246,7 +491,8 @@ static void d_local_prompt_process_volume(void)
     volume = s_prompt.target_volume;
     alert = s_prompt.volume_is_alert;
     apply_decoder = s_prompt.decoder_owned &&
-        (alert ? s_prompt.active_source != D_LOCAL_PROMPT_POMODORO : s_prompt.active_source == D_LOCAL_PROMPT_POMODORO);
+        (alert ? (s_prompt.active_source == D_LOCAL_PROMPT_ALARM || s_prompt.active_source == D_LOCAL_PROMPT_PREVIEW) :
+                 (s_prompt.active_source == D_LOCAL_PROMPT_POMODORO || s_prompt.active_source == D_LOCAL_PROMPT_WAKEUP));
     if (request == s_prompt.volume_completed) { spin_unlock(&s_prompt_lock); return; }
     spin_unlock(&s_prompt_lock);
     result = apply_decoder ? d_local_prompt_decoder_volume(volume) : D_OK;
@@ -299,7 +545,8 @@ static void d_local_prompt_process_start(void)
     s_prompt.stop_requested = 0U;
     s_prompt.stop_failed = 0U;
     spin_unlock(&s_prompt_lock);
-    result = d_local_prompt_decoder_start_checked(generation, volume, 0U, d_local_prompt_start_permitted);
+    result = d_local_prompt_decoder_start_checked(generation, volume, D_PROMPT_PCM_ONCE,
+                                                   d_local_prompt_start_permitted);
     d_local_prompt_start_completed(generation, result);
     d_local_prompt_process_stop();
 }
@@ -470,7 +717,8 @@ static void d_local_prompt_process_alert(void)
     s_alert_owner.start_issued = 1U;
     spin_unlock(&s_prompt_lock);
     result = d_local_prompt_decoder_start_checked(generation, request.volume,
-        request.source == D_LOCAL_PROMPT_ALARM, d_local_prompt_start_permitted);
+        request.source == D_LOCAL_PROMPT_ALARM ? D_PROMPT_PCM_REPEAT : D_PROMPT_PCM_ONCE,
+        d_local_prompt_start_permitted);
     d_local_prompt_start_completed(generation, result);
     d_local_prompt_process_stop();
 }
@@ -486,6 +734,9 @@ static void d_local_prompt_worker(void *context)
     for (;;) {
         /* SDK 在该队列接收内部派发服务回调。 */
         (void)__os_taskq_pend(messages, 16, 2);
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+        d_local_prompt_process_wakeup();
+#endif
         d_local_prompt_process_stop();
         d_local_prompt_process_volume();
         d_local_prompt_process_alert();
@@ -643,7 +894,11 @@ void d_local_prompt_foreground_set(uint32_t owner_bit, uint8_t held)
     else s_foreground_holds &= ~owner_bit;
     s_prompt.state.foreground = s_foreground_holds != 0U;
     if (held) s_sources[D_LOCAL_PROMPT_PREVIEW].wanted = s_sources[D_LOCAL_PROMPT_PREVIEW].pending = 0U;
-    if (held && s_prompt.active_source != D_LOCAL_PROMPT_ALARM) {
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+    if (s_foreground_holds != 1U) d_local_prompt_wakeup_revoke_locked();
+#endif
+    if (held && s_prompt.active_source != D_LOCAL_PROMPT_ALARM &&
+        s_prompt.active_source != D_LOCAL_PROMPT_WAKEUP) {
         s_prompt.stop_requested = 1U;
         s_prompt.stop_failed = 0U;
     }
@@ -671,6 +926,9 @@ d_err_t d_local_prompt_wait_stopped(uint32_t timeout_ms)
         uint8_t alarm;
         spin_lock(&s_prompt_lock);
         playing = s_prompt.decoder_owned || s_alert_owner.token != 0U;
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+        playing |= s_wakeup.pending;
+#endif
         failed = s_prompt.stop_failed || (s_alert_owner.token && s_alert_owner.error != D_OK);
         alarm = !s_prompt.state.quiescing && s_sources[D_LOCAL_PROMPT_ALARM].wanted;
         spin_unlock(&s_prompt_lock);
@@ -746,12 +1004,15 @@ void d_local_prompt_quiesce_begin(void)
 {
     spin_lock(&s_prompt_lock);
     s_prompt.state.quiescing = 1U;
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+    d_local_prompt_wakeup_revoke_locked();
+#endif
     s_prompt.state.pending = 0U;
     s_sources[D_LOCAL_PROMPT_ALARM].wanted = s_sources[D_LOCAL_PROMPT_ALARM].pending = 0U;
     s_sources[D_LOCAL_PROMPT_PREVIEW].wanted = s_sources[D_LOCAL_PROMPT_PREVIEW].pending = 0U;
     s_alert_owner.release_sent = 0U;
     s_prompt.stop_requested = 1U;
-    s_prompt.stop_failed = 0U;
+    if (s_prompt.active_source != D_LOCAL_PROMPT_WAKEUP) s_prompt.stop_failed = 0U;
     spin_unlock(&s_prompt_lock);
     d_local_prompt_wake();
 }
@@ -801,7 +1062,7 @@ d_err_t d_local_prompt_request_source(const d_local_prompt_request_t *request)
 {
     d_local_prompt_slot_t *slot;
     d_device_volume_alert_snapshot_t volume;
-    if (request == NULL || request->source < D_LOCAL_PROMPT_POMODORO || request->source >= D_LOCAL_PROMPT_SOURCE_COUNT ||
+    if (request == NULL || request->source < D_LOCAL_PROMPT_POMODORO || request->source > D_LOCAL_PROMPT_ALARM ||
         !request->event_id || !request->generation) return D_ERR_INVALID_ARG;
     if (request->source == D_LOCAL_PROMPT_POMODORO) {
         if (request->generation != request->event_id) return D_ERR_INVALID_ARG;
@@ -829,11 +1090,14 @@ d_err_t d_local_prompt_request_source(const d_local_prompt_request_t *request)
         d_err_t result = request->event_id == slot->request.event_id ? D_OK : D_ERR_INVALID_ARG;
         spin_unlock(&s_prompt_lock); return result;
     }
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+    if (request->source == D_LOCAL_PROMPT_ALARM) d_local_prompt_wakeup_revoke_locked();
+#endif
     slot->request = *request;
     slot->wanted = slot->pending = 1U;
     slot->error = D_OK;
     if (s_prompt.decoder_owned) s_prompt.stop_requested = 1U;
-    s_prompt.stop_failed = 0U;
+    if (s_prompt.active_source != D_LOCAL_PROMPT_WAKEUP) s_prompt.stop_failed = 0U;
     s_alert_owner.release_sent = 0U;
     spin_unlock(&s_prompt_lock);
     d_local_prompt_wake();
@@ -847,6 +1111,16 @@ void d_local_prompt_cancel_source(d_local_prompt_source_e source, uint32_t throu
 {
     d_local_prompt_slot_t *slot;
     if (source < D_LOCAL_PROMPT_POMODORO || source >= D_LOCAL_PROMPT_SOURCE_COUNT) return;
+    if (source == D_LOCAL_PROMPT_WAKEUP) {
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+        spin_lock(&s_prompt_lock);
+        if (!through_generation || !d_local_prompt_after(s_wakeup.ticket, through_generation))
+            d_local_prompt_wakeup_revoke_locked();
+        spin_unlock(&s_prompt_lock);
+        d_local_prompt_wake();
+#endif
+        return;
+    }
     if (source == D_LOCAL_PROMPT_POMODORO) { d_local_prompt_cancel(through_generation); return; }
     spin_lock(&s_prompt_lock);
     slot = &s_sources[source];
@@ -877,7 +1151,18 @@ void d_local_prompt_get_source_snapshot(d_local_prompt_source_e source, d_local_
     d_device_volume_get_alert_snapshot(&volume);
     spin_lock(&s_prompt_lock);
     snapshot->ready = s_prompt.state.ready;
-    if (source == D_LOCAL_PROMPT_POMODORO) {
+    if (source == D_LOCAL_PROMPT_WAKEUP) {
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+        snapshot->event_id = snapshot->generation = s_wakeup.ticket;
+        snapshot->released_ms = s_wakeup.released_ms;
+        snapshot->pending = s_wakeup.pending;
+        snapshot->owned = s_prompt.decoder_owned && s_prompt.active_source == source;
+        snapshot->playing = snapshot->owned && s_prompt.decoder_started;
+        if (snapshot->owned && s_prompt.stop_failed) snapshot->error = D_ERR_IO;
+#else
+        snapshot->ready = 0U;
+#endif
+    } else if (source == D_LOCAL_PROMPT_POMODORO) {
         snapshot->event_id = snapshot->generation = s_prompt.state.event_id;
         snapshot->error = s_prompt.state.error;
         snapshot->pending = s_prompt.state.pending;

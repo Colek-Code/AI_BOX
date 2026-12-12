@@ -4,7 +4,7 @@
  * @author  D_Code
  * @date    2026-05-19
  *
- * @note    基于阿里 Qwen RTOS SDK v1.1.0，通过 WebSocket 与云端交互。
+ * @note    基于阿里 Qwen RTOS SDK v1.3.1，通过 WebSocket 与云端交互。
  *          音频格式和采样率由 config/qwen_config.h 选择。
  *          功能在 config/app_config.h 选择，并由 config/internal/d_config_validate.h 校验互斥。
  */
@@ -37,6 +37,9 @@ typedef struct {
     qwen_session_snapshot_t session;
     qwen_state_e state;
     qwen_tool_snapshot_t tool; /* 仅运输结果，不是业务或保存完成确认。 */
+    uint8_t capture_ready; /**< 当前会话的录音票据已确认硬件打开并进入 FEEDING。 */
+    uint8_t capture_buffering; /**< 麦克风已打开且本地预录有效，尚未上行。 */
+    uint8_t capture_repeat; /**< 上一段预录已丢弃，下一次有效识别前提示重问。 */
 } qwen_service_snapshot_t;
 
 typedef enum {

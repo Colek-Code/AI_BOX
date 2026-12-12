@@ -376,24 +376,22 @@ void d_event_publish(d_event_id_t id, const void *data, uint16_t data_len)
 /**
  * @brief 尝试异步入队载荷副本；完整接口合同见 d_event_bus.h。
  */
-void d_event_post(d_event_id_t id, const void *data, uint16_t data_len)
+d_err_t d_event_try_post(d_event_id_t id, const void *data, uint16_t data_len)
 {
     event_queue_item_t *item;
 
     if (!s_initialized) {
-        return;
+        return D_ERR_NOT_READY;
     }
 
     if (data_len > D_EVENT_DATA_MAX) {
-        LOGE(TAG, "d_event_post: 数据过大 (%d > %d)", data_len, D_EVENT_DATA_MAX);
-        return;
+        return D_ERR_INVALID_ARG;
     }
 
     OS_ENTER_CRITICAL();
     if (ring_is_full()) {
         OS_EXIT_CRITICAL();
-        LOGE(TAG, "d_event_post: 队列已满, 事件 0x%04x 丢弃", id);
-        return;
+        return D_ERR_FULL;
     }
 
     item = &s_ring_buf[s_ring_head];
@@ -411,4 +409,18 @@ void d_event_post(d_event_id_t id, const void *data, uint16_t data_len)
 
     /* 通知分发任务 */
     os_sem_post(&s_ring_sem);
+    return D_OK;
+}
+
+/**
+ * @brief 兼容无返回值的生产者，保留原有丢弃诊断。
+ */
+void d_event_post(d_event_id_t id, const void *data, uint16_t data_len)
+{
+    d_err_t result = d_event_try_post(id, data, data_len);
+    if (result == D_ERR_FULL) {
+        LOGE(TAG, "d_event_post: 队列已满, 事件 0x%04x 丢弃", id);
+    } else if (result == D_ERR_INVALID_ARG) {
+        LOGE(TAG, "d_event_post: 数据过大 (%d > %d)", data_len, D_EVENT_DATA_MAX);
+    }
 }

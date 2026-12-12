@@ -7,6 +7,7 @@ typedef enum {
     D_LOCAL_PROMPT_POMODORO = 0,
     D_LOCAL_PROMPT_PREVIEW,
     D_LOCAL_PROMPT_ALARM,
+    D_LOCAL_PROMPT_WAKEUP,
     D_LOCAL_PROMPT_SOURCE_COUNT,
 } d_local_prompt_source_e;
 
@@ -26,6 +27,7 @@ typedef struct {
     uint8_t pending;
     uint8_t playing; /* START 已确认；仅在 STOP 检查成功后清除。 */
     uint8_t owned;   /* 同时涵盖 OPEN/START 在途与失败后保留的资源。 */
+    uint32_t released_ms; /**< 唤醒短音完成 STOP 或跳过的单调时刻，须同时核对票据、占用与错误。 */
 } d_local_prompt_source_snapshot_t;
 
 typedef struct {
@@ -42,7 +44,7 @@ typedef struct {
  */
 d_err_t d_local_prompt_register_alarm_handoff(const d_local_prompt_handoff_t *handoff);
 /**
- * @brief 按来源和代次受理提示音、试听或闹铃意图。
+ * @brief 按来源和代次受理番茄钟、试听或闹铃意图。唤醒须走独立前台授权入口。
  * @param[in] request 复制的请求；番茄钟要求 generation 等于 event_id，其他来源代次递增，音量为 1～100。
  * @return 受理及相同事件的同代次请求返回 D_OK；参数、就绪或准入冲突返回对应错误。
  * @note D_OK 仅表示受理，不表示已播放；闹铃优先于试听。来源间事件编号独立。
@@ -83,6 +85,29 @@ typedef struct {
  * @note 初始化尝试不自动重试；线程及后端就绪仍分别受实际注册结果限制。
  */
 d_err_t d_local_prompt_init(void);
+
+#if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+/** 唤醒会话受理至提交 START 的最长等待时间，不含同步启动或物理出声延时。 */
+#define D_LOCAL_PROMPT_WAKEUP_WINDOW_MS 500U
+/**
+ * @brief 提交一次前台所有者授权的媒体短音，票据只消费一次。
+ * @param[in] ticket 独立于连接代次的非零递增票据。
+ * @param[in] created_ms 原启动受理时刻。
+ * @param[in] valid 生命周期内有效的非阻塞资格查询，仅在提示音锁外调用。
+ * @return D_OK 表示排队成功；静音、失效或资源冲突直接跳过并返回原因。
+ */
+d_err_t d_local_prompt_wakeup_submit(uint32_t ticket, uint32_t created_ms, uint8_t (*valid)(uint32_t));
+/**
+ * @brief 关闭指定票据的启动许可并等待工作任务确认释放。
+ * @param[in] ticket 本次票据，零表示只查询现有占用。
+ * @param[in] cancel 非零时打断播放，零时允许已开始的短音自然结束。
+ * @param[in] timeout_ms 等待上限，零仅检查一次，不授权重试。
+ * @return 无排队或在途占用返回 D_OK，STOP 失败返回 D_ERR_IO，超时仍保留资源。
+ * @note 同票据的阻塞关闭先报告停止错误，再次调用授权一次受控重试；并发等待共用在途结果。
+ *       仅提示音任务执行 STOP。查询、静默和其他来源的抢占均不能解除失败保留。
+ */
+d_err_t d_local_prompt_wakeup_close(uint32_t ticket, uint8_t cancel, uint32_t timeout_ms);
+#endif
 /**
  * @brief 注册用于检查上层音频忙碌状态的探针。
  * @param[in] probe 静态生命周期、非阻塞的快照探针。

@@ -33,14 +33,18 @@
 
 #if defined CONFIG_BT_ENABLE || defined CONFIG_WIFI_ENABLE
 #include "wifi/wifi_connect.h"
+/**
+ * @brief WL82 板级 Wi-Fi RF 默认校准参数，供 SDK 射频初始化阶段作为默认值读取。
+ * @note 普通配置下由 user_cfg.c 对应 getter 优先读取 VM 校准记录；旧机保留 VM 烧录或 OTA 时旧值优先生效，须空片或擦除对应 VM 项后才会写入板级默认值。
+ */
 const struct wifi_calibration_param wifi_calibration_param = {
 	.xosc_l = 0xb,
 	.xosc_r = 0xb,
 	.pa_trim_data = {1, 7, 4, 7, 11, 1, 7},
 	.mcs_dgain = {
-		45, 45, 45, 42,
-		60, 60, 75, 70, 62, 52, 50, 38,
-		62, 80, 70, 62, 50, 48, 40, 36,
+		0x29, 0x29, 0x29, 0x29,                         /* 802.11b（1/2/5.5/11M）数字增益。 */
+		0x33, 0x36, 0x3d, 0x3b, 0x31, 0x31, 0x23, 0x22, /* 802.11g（6/9/12/18/24/36/48/54M）数字增益。 */
+		0x30, 0x42, 0x32, 0x31, 0x28, 0x25, 0x23, 0x1f, /* 802.11n HT20（MCS0..MCS7）数字增益。 */
 	},
 };
 #endif

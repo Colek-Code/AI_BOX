@@ -1,6 +1,6 @@
 # D_Code 开发指南
 
-适用 AC791N SDK 1.2.14、pi32v2/r3 工具链，默认 GC9307/HYN 板和 Product UI。
+适用 AC791N SDK 1.2.14、pi32v2/r3 工具链，默认 GC9307/HYN 板和 Product UI。功能演进与升级说明见 [更新日志](../../CHANGELOG.md)。
 
 ## 配置
 

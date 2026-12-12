@@ -1,7 +1,7 @@
 # AI BOX
 
 基于杰理 AC791N SDK 1.2.14 的触屏语音终端固件，使用 C 和 LVGL 开发。
-应用源码位于 [apps/D_Code](apps/D_Code/README.md)，工程包含 SDK、预编译库和界面资源。
+应用源码位于 [apps/D_Code](apps/D_Code/README.md)，工程包含 SDK、预编译库和界面资源。功能演进与升级说明见 [更新日志](CHANGELOG.md)。
 
 ## 功能
 

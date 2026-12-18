@@ -30,9 +30,7 @@
 #define PRODUCT_UI_STATUS_WIFI_BAR_H2    10
 #define PRODUCT_UI_STATUS_WIFI_BAR_H3    13
 #define PRODUCT_UI_STATUS_BT_ICON        14
-/* 电池几何沿用竖屏 Cipher 状态栏 cipher_battery_icon：
- * 外框 26×14、内缩 2 像素，最大填充 22×10，端点 2×6。
- * 参考 legacy_ui/cipher_panel/cipher_panel_demo.c 的同名图形。 */
+/* 电池右端固定，只有充电时才在左侧为闪电和间距预留宽度。 */
 #define PRODUCT_UI_STATUS_BAT_BODY_W     26
 #define PRODUCT_UI_STATUS_BAT_BODY_H     14
 #define PRODUCT_UI_STATUS_BAT_TIP_W      2
@@ -41,6 +39,9 @@
 #define PRODUCT_UI_STATUS_BAT_INSET      2
 #define PRODUCT_UI_STATUS_BAT_FILL_MAX   22
 #define PRODUCT_UI_STATUS_BAT_FILL_H     10
+#define PRODUCT_UI_STATUS_BAT_CHARGE_W   8
+#define PRODUCT_UI_STATUS_BAT_CHARGE_H   10
+#define PRODUCT_UI_STATUS_BAT_CHARGE_GAP 2
 #define PRODUCT_UI_STATUS_BAT_TRACK_OPA  LV_OPA_TRANSP
 #define PRODUCT_UI_ROW_H                 36
 #define PRODUCT_UI_TOUCH_MIN             36
@@ -163,6 +164,9 @@ typedef enum {
     PRODUCT_UI_COLOR_MUSIC_OUTLINE,
     PRODUCT_UI_COLOR_MUSIC_LIST_MUTED,
     PRODUCT_UI_COLOR_MUSIC_LIST_GLYPH,
+    PRODUCT_UI_COLOR_BATTERY_CHARGING_ON_LIGHT,
+    PRODUCT_UI_COLOR_BATTERY_CHARGING_ON_DARK,
+    PRODUCT_UI_COLOR_BATTERY_LOW_ON_DARK,
     PRODUCT_UI_COLOR_COUNT
 } product_ui_color_e;
 

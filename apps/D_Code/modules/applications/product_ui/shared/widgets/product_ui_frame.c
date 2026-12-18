@@ -170,32 +170,60 @@ static const lv_style_const_prop_t s_wifi_box_geometry[] = {
     STATUS_VALUE(HEIGHT, PRODUCT_UI_STATUS_ICON_H), STATUS_VALUE(BG_OPA, LV_OPA_TRANSP),
     STATUS_VALUE(BORDER, 0), STATUS_ZERO_PADDING, LV_STYLE_CONST_PROPS_END
 };
+/* LV_SYMBOL_CHARGE 的单字形字体，每行 8 个 4 位覆盖度，字形 0 留给缺字。 */
+static const uint8_t s_charge_bitmap[] = {
+    0x00, 0x00, 0x3F, 0xE0,
+    0x00, 0x05, 0xFF, 0xC0,
+    0x00, 0x6F, 0xFF, 0x60,
+    0x08, 0xFF, 0xFA, 0x00,
+    0xAF, 0xFF, 0xFF, 0xFA,
+    0xAF, 0xFF, 0xFF, 0xFA,
+    0x00, 0xAF, 0xFF, 0x80,
+    0x06, 0xFF, 0xF6, 0x00,
+    0x0C, 0xFF, 0x50, 0x00,
+    0x0E, 0xF3, 0x00, 0x00,
+};
+static const lv_font_fmt_txt_glyph_dsc_t s_charge_glyphs[] = {
+    {0},
+    {.adv_w = 8 * 16, .box_w = 8, .box_h = 10},
+};
+static const lv_font_fmt_txt_cmap_t s_charge_cmap = {
+    .range_start = 0xF0E7, .range_length = 1, .glyph_id_start = 1,
+    .type = LV_FONT_FMT_TXT_CMAP_FORMAT0_TINY,
+};
+static const lv_font_fmt_txt_dsc_t s_charge_font_data = {
+    .glyph_bitmap = s_charge_bitmap, .glyph_dsc = s_charge_glyphs,
+    .cmaps = &s_charge_cmap, .cmap_num = 1, .bpp = 4,
+};
+static const lv_font_t s_charge_font = {
+    .get_glyph_dsc = lv_font_get_glyph_dsc_fmt_txt,
+    .get_glyph_bitmap = lv_font_get_bitmap_fmt_txt,
+    .line_height = 10, .base_line = 0, .dsc = &s_charge_font_data, .fallback = NULL,
+};
 static const lv_style_const_prop_t s_battery_host_geometry[] = {
-    STATUS_VALUE(WIDTH, PRODUCT_UI_STATUS_BAT_BODY_W + PRODUCT_UI_STATUS_BAT_TIP_GAP + PRODUCT_UI_STATUS_BAT_TIP_W),
     STATUS_VALUE(HEIGHT, PRODUCT_UI_STATUS_BAT_BODY_H), STATUS_VALUE(BG_OPA, LV_OPA_TRANSP),
     STATUS_VALUE(BORDER, 0), STATUS_ZERO_PADDING, LV_STYLE_CONST_PROPS_END
 };
 static const lv_style_const_prop_t s_battery_body_geometry[] = {
     STATUS_VALUE(WIDTH, PRODUCT_UI_STATUS_BAT_BODY_W), STATUS_VALUE(HEIGHT, PRODUCT_UI_STATUS_BAT_BODY_H),
-    STATUS_VALUE(X, 0), STATUS_VALUE(Y, 0), STATUS_VALUE(BG_OPA, LV_OPA_TRANSP),
+    STATUS_VALUE(Y, 0), STATUS_VALUE(BG_OPA, LV_OPA_TRANSP),
     STATUS_VALUE(BORDER, 1), STATUS_VALUE(RADIUS, 2), STATUS_ZERO_PADDING, LV_STYLE_CONST_PROPS_END
 };
 static const lv_style_const_prop_t s_battery_fill_geometry[] = {
     STATUS_VALUE(WIDTH, 0), STATUS_VALUE(HEIGHT, PRODUCT_UI_STATUS_BAT_FILL_H),
-    STATUS_VALUE(X, PRODUCT_UI_STATUS_BAT_INSET), STATUS_VALUE(Y, PRODUCT_UI_STATUS_BAT_INSET),
-    STATUS_VALUE(BG_OPA, LV_OPA_COVER), STATUS_VALUE(BORDER, 0), STATUS_VALUE(RADIUS, 0),
+    STATUS_VALUE(Y, PRODUCT_UI_STATUS_BAT_INSET),
+    STATUS_VALUE(BG_OPA, LV_OPA_COVER), STATUS_VALUE(BORDER, 0), STATUS_VALUE(RADIUS, 1),
     STATUS_ZERO_PADDING, LV_STYLE_CONST_PROPS_END
 };
 static const lv_style_const_prop_t s_battery_tip_geometry[] = {
     STATUS_VALUE(WIDTH, PRODUCT_UI_STATUS_BAT_TIP_W), STATUS_VALUE(HEIGHT, PRODUCT_UI_STATUS_BAT_TIP_H),
-    STATUS_VALUE(X, PRODUCT_UI_STATUS_BAT_BODY_W + PRODUCT_UI_STATUS_BAT_TIP_GAP),
     STATUS_VALUE(Y, (PRODUCT_UI_STATUS_BAT_BODY_H - PRODUCT_UI_STATUS_BAT_TIP_H) / 2U),
     STATUS_VALUE(BG_OPA, LV_OPA_COVER), STATUS_VALUE(BORDER, 0), STATUS_VALUE(RADIUS, 1),
     LV_STYLE_CONST_PROPS_END
 };
 static const lv_style_const_prop_t s_battery_charge_geometry[] = {
-    STATUS_VALUE(WIDTH, PRODUCT_UI_STATUS_BAT_BODY_W), STATUS_VALUE(HEIGHT, PRODUCT_UI_STATUS_BAT_BODY_H),
-    STATUS_VALUE(ALIGN, LV_ALIGN_LEFT_MID), STATUS_VALUE(X, 0), STATUS_VALUE(Y, 0),
+    STATUS_VALUE(WIDTH, PRODUCT_UI_STATUS_BAT_CHARGE_W), STATUS_VALUE(HEIGHT, PRODUCT_UI_STATUS_BAT_CHARGE_H),
+    STATUS_VALUE(X, 0), STATUS_VALUE(Y, (PRODUCT_UI_STATUS_BAT_BODY_H - PRODUCT_UI_STATUS_BAT_CHARGE_H) / 2),
     STATUS_VALUE(TEXT_ALIGN, LV_TEXT_ALIGN_CENTER), LV_STYLE_CONST_PROPS_END
 };
 static const lv_style_const_prop_t s_status_root_geometry[] = {
@@ -284,7 +312,7 @@ static int product_ui_wifi_signal_create(product_ui_status_view_t *view,
 }
 
 /**
- * @brief 创建固定 flex 单元内的电池外框、独立填充、端点及充电标志。
+ * @brief 在同一 flex 单元内创建电池外框、独立填充、端点及充电标志。
  * @param[in,out] view 接收电池对象引用的持续状态。
  * @param[in,out] parent 电池父容器。
  * @return 完整创建为 0，参数或对象失败为 -1，部分对象仍属父树。
@@ -335,8 +363,8 @@ static int product_ui_battery_create(product_ui_status_view_t *view,
     lv_obj_add_style(view->battery_tip, &s_battery_tip_style, 0);
     lv_obj_clear_flag(view->battery_tip, LV_OBJ_FLAG_CLICKABLE);
 
-    /* 充电标志对齐电池本体，host 还包含更宽的端点。 */
     lv_obj_add_style(view->battery_charge, &s_battery_charge_style, 0);
+    lv_obj_set_style_text_font(view->battery_charge, &s_charge_font, 0);
     lv_obj_add_flag(view->battery_charge, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(view->battery_charge, LV_OBJ_FLAG_CLICKABLE);
     return 0;
@@ -980,8 +1008,15 @@ static product_ui_status_projection_t product_ui_status_project(
     if (status->valid_mask & PRODUCT_UI_STATUS_VALID_BATTERY) {
         percent = LV_MIN(status->battery_percent, 100U);
         next.battery_opa = LV_OPA_COVER;
-        if (status->battery_percent <= 20U) next.battery_color = product_ui_color(PRODUCT_UI_COLOR_DANGER);
         next.charging = status->is_charging != 0U;
+        /* is_light 表示浅色前景，对应深色背景。 */
+        if (next.charging) {
+            next.battery_color = product_ui_color(view->is_light ?
+                PRODUCT_UI_COLOR_BATTERY_CHARGING_ON_DARK : PRODUCT_UI_COLOR_BATTERY_CHARGING_ON_LIGHT);
+        } else if (percent <= 20U) {
+            next.battery_color = product_ui_color(view->is_light ?
+                PRODUCT_UI_COLOR_BATTERY_LOW_ON_DARK : PRODUCT_UI_COLOR_DANGER);
+        }
     }
     next.battery_width = (uint8_t)(((uint32_t)percent * PRODUCT_UI_STATUS_BAT_FILL_MAX) / 100U);
     return next;
@@ -1003,6 +1038,7 @@ static void product_ui_status_projection_apply(product_ui_status_view_t *view,
         lv_obj_set_style_text_color(view->time, next->foreground, 0);
         lv_obj_set_style_image_recolor(view->bluetooth, next->foreground, 0);
         lv_obj_set_style_border_color(view->battery, next->foreground, 0);
+        lv_obj_set_style_bg_color(view->battery_tip, next->foreground, 0);
         lv_obj_set_style_text_color(view->battery_charge, next->foreground, 0);
         lv_obj_set_style_text_color(view->battery_text, next->foreground, 0);
         for (i = 0U; i < PRODUCT_UI_WIFI_BAR_COUNT; i++)
@@ -1010,15 +1046,21 @@ static void product_ui_status_projection_apply(product_ui_status_view_t *view,
     }
     if (first || !lv_color_eq(old->battery_color, next->battery_color)) {
         lv_obj_set_style_bg_color(view->battery_fill, next->battery_color, 0);
-        lv_obj_set_style_bg_color(view->battery_tip, next->battery_color, 0);
     }
     if (first || old->battery_width != next->battery_width) {
         lv_obj_set_size(view->battery_fill, next->battery_width, PRODUCT_UI_STATUS_BAT_FILL_H);
         lv_obj_update_flag(view->battery_fill, LV_OBJ_FLAG_HIDDEN, next->battery_width == 0U);
     }
     if (first || old->charging != next->charging) {
+        const int32_t body_x = next->charging ?
+            PRODUCT_UI_STATUS_BAT_CHARGE_W + PRODUCT_UI_STATUS_BAT_CHARGE_GAP : 0;
+        const int32_t tip_x = body_x + PRODUCT_UI_STATUS_BAT_BODY_W + PRODUCT_UI_STATUS_BAT_TIP_GAP;
+
+        lv_obj_set_width(view->battery_host, tip_x + PRODUCT_UI_STATUS_BAT_TIP_W);
+        lv_obj_set_x(view->battery, body_x);
+        lv_obj_set_x(view->battery_fill, body_x + PRODUCT_UI_STATUS_BAT_INSET);
+        lv_obj_set_x(view->battery_tip, tip_x);
         lv_obj_update_flag(view->battery_charge, LV_OBJ_FLAG_HIDDEN, !next->charging);
-        if (next->charging) lv_obj_move_foreground(view->battery_charge);
     }
     if (first || old->time_opa != next->time_opa) lv_obj_set_style_opa(view->time, next->time_opa, 0);
     if (first || old->wifi_opa != next->wifi_opa) lv_obj_set_style_opa(view->wifi, next->wifi_opa, 0);
@@ -1029,7 +1071,6 @@ static void product_ui_status_projection_apply(product_ui_status_view_t *view,
             lv_obj_set_style_bg_opa(view->wifi_bar[i], next->wifi_bars[i], 0);
     if (first) {
         lv_obj_set_style_bg_opa(view->battery, LV_OPA_TRANSP, 0);
-        lv_obj_set_pos(view->battery_fill, PRODUCT_UI_STATUS_BAT_INSET, PRODUCT_UI_STATUS_BAT_INSET);
         lv_obj_add_flag(view->battery_text, LV_OBJ_FLAG_HIDDEN);
     }
 }

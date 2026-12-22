@@ -55,6 +55,7 @@ typedef struct {
     uint32_t generation;
     uint8_t owners;
     uint8_t release_requested;
+    uint8_t stop_retry_requested; /**< 已请求重试的客户端位，不授予空闲回调释放权。 */
 } product_media_maintenance_state_t;
 
 /* 执行在途、故障保留与恢复确认是独立状态，不能相互替代。 */
@@ -70,10 +71,20 @@ typedef struct {
     uint8_t recovery_percent;
 } product_media_volume_state_t;
 
+/** 绑定阶段只记录对端装配进度。部分失败回到 UNBOUND 时保留已取得的
+ *  MUSIC_HOLD_STARTUP 和已注册的静态回调，供重试沿用，启动成功后再归还占用。 */
+typedef enum {
+    PRODUCT_MEDIA_BIND_UNBOUND = 0, /**< 尚未绑定或绑定失败，禁止启动。 */
+    PRODUCT_MEDIA_BIND_BINDING,     /**< 已认领绑定，锁外调用对端期间拒绝重入。 */
+    PRODUCT_MEDIA_BIND_BOUND        /**< 所有启用的对端已绑定，允许启动。 */
+} product_media_bind_state_e;
+
+/** 绑定、音量后端启动和启动占用归还各自记录进度。 */
 typedef struct {
-    uint8_t is_ready;
-    uint8_t is_release_pending;
-    uint16_t reconcile_timer; /* 仅由串行启动阶段创建。 */
+    product_media_bind_state_e bind_state; /**< 媒体锁保护的绑定阶段。 */
+    uint8_t is_ready;                      /**< 后端注册成功，公开就绪还须排除音量故障。 */
+    uint8_t is_release_pending;            /**< 已请求归还启动占用，等待音乐服务确认。 */
+    uint16_t reconcile_timer;              /**< 串行启动管理的备用定时器编号，零表示未创建。 */
 } product_media_startup_state_t;
 
 static product_media_maintenance_state_t s_media_maintenance;
@@ -401,7 +412,7 @@ static void product_ui_media_alarm_release(uint32_t token)
 
 /**
  * @brief 音乐真实收敛后，按票据推进启动、语音、闹铃及其他挂起释放。
- * @note 后端调用在锁外执行，更新本地状态前核对原票据；无法完成时保留意图供之后继续。
+ * @note 锁内仅为已绑定且启动成功的协调器采纳启动释放意图。锁外归还失败时保留意图。
  */
 static void product_ui_media_reconcile_releases(void)
 {
@@ -415,7 +426,8 @@ static void product_ui_media_reconcile_releases(void)
     voice_pending = s_voice.phase == PRODUCT_MEDIA_HANDOFF_RESERVED && s_voice.is_release_requested;
     alert_pending = s_alert.phase == PRODUCT_MEDIA_HANDOFF_RESERVED && s_alert.is_release_requested;
     qwen_held = s_alert.is_qwen_held;
-    startup_pending = s_media_startup.is_release_pending;
+    startup_pending = s_media_startup.bind_state == PRODUCT_MEDIA_BIND_BOUND &&
+        s_media_startup.is_ready && s_media_startup.is_release_pending;
     spin_unlock(&s_media_lock);
     if (startup_pending && music_service_hold_release(MUSIC_HOLD_STARTUP, 1U) == D_OK) {
         spin_lock(&s_media_lock);
@@ -642,7 +654,7 @@ static void product_ui_media_reconcile_volume(void)
 
 /**
  * @brief 取得某维护客户端独立占用位，推进代次并锁外请求音乐收敛。
- * @param[in] owner OTA、电源或外部客户端的独立位。
+ * @param[in] owner OTA 或电源的独立占用位。
  */
 static void product_ui_media_maintenance_claim(uint8_t owner)
 {
@@ -650,15 +662,14 @@ static void product_ui_media_maintenance_claim(uint8_t owner)
     spin_lock(&s_media_lock);
     s_media_maintenance.owners |= owner;
     s_media_maintenance.release_requested &= (uint8_t)~owner;
+    s_media_maintenance.stop_retry_requested &= (uint8_t)~owner;
     if (++s_media_maintenance.generation == 0U) ++s_media_maintenance.generation;
     generation = s_media_maintenance.generation;
     spin_unlock(&s_media_lock);
     (void)music_service_hold_begin(MUSIC_HOLD_MAINTENANCE, generation);
 }
 
-/**
- * @brief 为 OTA 固定客户端取得维护占用，发起音乐收敛。
- */
+/** @brief 为 OTA 取得维护占用；完整合同见 product_ui_media_runtime.h。 */
 void product_ui_media_maintenance_begin(void)
 {
     product_ui_media_maintenance_claim(PRODUCT_MEDIA_MAINT_OTA);
@@ -683,9 +694,7 @@ static d_err_t product_ui_media_wait_music(uint32_t timeout_ms)
     return D_ERR_TIMEOUT;
 }
 
-/**
- * @brief 只在 OTA 已持有维护占用时等待音乐收敛。
- */
+/** @brief 按 OTA 占用状态等待音乐收敛；完整合同见 product_ui_media_runtime.h。 */
 d_err_t product_ui_media_maintenance_wait(uint32_t timeout_ms)
 {
     uint8_t held;
@@ -695,6 +704,41 @@ d_err_t product_ui_media_maintenance_wait(uint32_t timeout_ms)
     /* OTA 可能在取得媒体占用前失败；部分开始的回退
      * 不能等待与其无关的正在播放所有者。 */
     return held ? product_ui_media_wait_music(timeout_ms) : D_OK;
+}
+
+/**
+ * @brief 仅在显式取消发现停止失败时，按客户端认领一次原代次重试。
+ * @param[in] owner OTA 维护占用位。
+ * @return 返回本次音乐检查结果，重试受理不代表已停止。
+ * @note 同一客户端串行取消。锁外检查和请求音乐，代次变化时丢弃旧观察。
+ */
+static d_err_t product_ui_media_cancel_poll(uint8_t owner)
+{
+    uint32_t generation;
+    d_err_t result;
+    uint8_t retry;
+    spin_lock(&s_media_lock);
+    if (!(s_media_maintenance.owners & owner)) {
+        spin_unlock(&s_media_lock);
+        return D_OK;
+    }
+    generation = s_media_maintenance.generation;
+    spin_unlock(&s_media_lock);
+    result = product_ui_media_wait_music(0U);
+    if (result != D_ERR_IO) return result;
+    spin_lock(&s_media_lock);
+    retry = generation == s_media_maintenance.generation && (s_media_maintenance.owners & owner) &&
+        !((s_media_maintenance.stop_retry_requested | s_media_maintenance.release_requested) & owner);
+    if (retry) s_media_maintenance.stop_retry_requested |= owner;
+    spin_unlock(&s_media_lock);
+    if (retry) (void)music_service_hold_begin(MUSIC_HOLD_MAINTENANCE, generation);
+    return result;
+}
+
+/** @brief 检查 OTA 取消时的音乐停止结果，完整合同见 product_ui_media_runtime.h。 */
+d_err_t product_ui_media_maintenance_cancel_poll(void)
+{
+    return product_ui_media_cancel_poll(PRODUCT_MEDIA_MAINT_OTA);
 }
 
 /**
@@ -713,6 +757,7 @@ static void product_ui_media_reconcile_maintenance(void)
         /* 解除一个客户端不能顺带释放其他客户端的音乐占用。 */
         s_media_maintenance.owners &= (uint8_t)~pending;
         s_media_maintenance.release_requested &= (uint8_t)~pending;
+        s_media_maintenance.stop_retry_requested &= (uint8_t)~pending;
         spin_unlock(&s_media_lock);
         return;
     }
@@ -723,6 +768,7 @@ static void product_ui_media_reconcile_maintenance(void)
     if (generation == s_media_maintenance.generation) {
         s_media_maintenance.owners &= (uint8_t)~pending;
         s_media_maintenance.release_requested &= (uint8_t)~pending;
+        s_media_maintenance.stop_retry_requested &= (uint8_t)~pending;
     }
     spin_unlock(&s_media_lock);
 }
@@ -730,7 +776,7 @@ static void product_ui_media_reconcile_maintenance(void)
 /**
  * @brief 保存指定客户端释放意图，首次显式取消可重试一次音乐停止。
  * @param[in] owner 要解除的独立维护客户端位。
- * @return 该客户端已解除返回 D_OK，仍持有返回 BUSY。
+ * @return 已解除返回 D_OK，仍持有返回 D_ERR_BUSY。
  * @note 空闲回调只协调完成，不连续发出无限 STOP 重试。
  */
 static d_err_t product_ui_media_maintenance_drop(uint8_t owner)
@@ -738,32 +784,26 @@ static d_err_t product_ui_media_maintenance_drop(uint8_t owner)
     uint32_t generation;
     uint8_t retry, active;
     spin_lock(&s_media_lock);
-    if (!(s_media_maintenance.owners & owner)) {
+    if (s_media_maintenance.owners & owner) {
+        generation = s_media_maintenance.generation;
+        retry = !((s_media_maintenance.release_requested | s_media_maintenance.stop_retry_requested) & owner);
+        s_media_maintenance.release_requested |= owner;
         spin_unlock(&s_media_lock);
-        return D_OK;
+        /* 直接释放与取消检查共用同一次停止重试。 */
+        if (retry) (void)music_service_hold_begin(MUSIC_HOLD_MAINTENANCE, generation);
+        product_ui_media_reconcile_releases();
+        spin_lock(&s_media_lock);
     }
-    generation = s_media_maintenance.generation;
-    retry = !(s_media_maintenance.release_requested & owner);
-    s_media_maintenance.release_requested |= owner;
-    spin_unlock(&s_media_lock);
-    /* 一次显式取消允许重试失败停止；空闲回调只协调完成，
-     * 不连续发出无界 STOP 重试。 */
-    if (retry) (void)music_service_hold_begin(MUSIC_HOLD_MAINTENANCE, generation);
-    product_ui_media_reconcile_releases();
-    spin_lock(&s_media_lock);
     active = (s_media_maintenance.owners & owner) != 0U;
     spin_unlock(&s_media_lock);
     return active ? D_ERR_BUSY : D_OK;
 }
 
-/**
- * @brief 持久记录 OTA 释放意图并尝试完成占用解除。
- */
+/** @brief 请求解除 OTA 维护占用；完整合同见 product_ui_media_runtime.h。 */
 d_err_t product_ui_media_maintenance_release(void)
 {
     return product_ui_media_maintenance_drop(PRODUCT_MEDIA_MAINT_OTA);
 }
-
 
 #if D_FEATURE_POWER_CONTROL
 /**
@@ -807,9 +847,7 @@ static const power_ctrl_prepare_ops_t s_power_peer = {
 };
 #endif
 
-/**
- * @brief 串行绑定音乐配置、提示音交接、语音及电源协作回调。
- */
+/** @brief 绑定媒体策略与各对端并取得启动占用；完整合同见 product_ui_media_runtime.h。 */
 d_err_t product_ui_media_runtime_bind(void)
 {
     static const music_config_t config = {
@@ -820,21 +858,51 @@ d_err_t product_ui_media_runtime_bind(void)
         .prepare = product_ui_media_prepare,
         .released = product_ui_media_released
     };
-    d_err_t result = music_service_configure(&config);
-    if (result != D_OK) return result;
-    /* 可能较慢的媒体卡扫描之前必须先同步初始音量。 */
-    (void)music_service_hold_begin(MUSIC_HOLD_STARTUP, 1U);
-    result = d_local_prompt_register_foreground_probe(product_ui_media_foreground_busy);
-    if (result != D_OK) return result;
-    result = d_local_prompt_register_alarm_handoff(&s_alarm_peer);
-    if (result != D_OK) return result;
+    d_err_t result;
+
+    spin_lock(&s_media_lock);
+    if (s_media_startup.bind_state == PRODUCT_MEDIA_BIND_BOUND) {
+        spin_unlock(&s_media_lock);
+        return D_OK;
+    }
+    if (s_media_startup.bind_state == PRODUCT_MEDIA_BIND_BINDING) {
+        spin_unlock(&s_media_lock);
+        return D_ERR_BUSY;
+    }
+    s_media_startup.bind_state = PRODUCT_MEDIA_BIND_BINDING;
+    spin_unlock(&s_media_lock);
+
+    result = music_service_configure(&config);
+    if (result == D_OK) {
+        result = music_service_hold_begin(MUSIC_HOLD_STARTUP, 1U);
+    }
+    if (result == D_OK) {
+        result = d_local_prompt_register_foreground_probe(product_ui_media_foreground_busy);
+    }
+    if (result == D_OK) {
+        result = d_local_prompt_register_alarm_handoff(&s_alarm_peer);
+    }
 #if D_FEATURE_QWEN
-    result = qwen_service_bind_audio_peer(&s_voice_peer);
-    if (result != D_OK) return result;
+    if (result == D_OK) {
+        result = qwen_service_bind_audio_peer(&s_voice_peer);
+    }
 #endif
 #if D_FEATURE_POWER_CONTROL
-    result = power_ctrl_bind_prepare(&s_power_peer);
+    if (result == D_OK) {
+        result = power_ctrl_bind_prepare(&s_power_peer);
+    }
 #endif
+
+    spin_lock(&s_media_lock);
+    if (result == D_OK) {
+        s_media_startup.bind_state = PRODUCT_MEDIA_BIND_BOUND;
+    } else {
+        /* 启动票据一旦归还便不可重放，部分失败不能提前归还。 */
+        s_media_startup.bind_state = PRODUCT_MEDIA_BIND_UNBOUND;
+        s_media_startup.is_ready = 0U;
+        s_media_startup.is_release_pending = 0U;
+    }
+    spin_unlock(&s_media_lock);
     return result;
 }
 
@@ -854,15 +922,23 @@ static void product_ui_media_reconcile_tick(void *context)
     if (pending) product_ui_media_reconcile_releases();
 }
 
-/**
- * @brief 串行注册设备音量后端，建立无需页面的释放与恢复推进路径。
- */
+/** @brief 启动音量后端并推进启动占用归还；完整合同见 product_ui_media_runtime.h。 */
 d_err_t product_ui_media_runtime_start(void)
 {
     static const d_device_volume_backend_t backend = {product_ui_media_volume, NULL};
     music_snapshot_t music;
     uint8_t timer_created = 0U;
     d_err_t result;
+
+    spin_lock(&s_media_lock);
+    if (s_media_startup.bind_state != PRODUCT_MEDIA_BIND_BOUND) {
+        s_media_startup.is_ready = 0U;
+        s_media_startup.is_release_pending = 0U;
+        spin_unlock(&s_media_lock);
+        return D_ERR_NOT_READY;
+    }
+    spin_unlock(&s_media_lock);
+
     /* 启动串行。可选 worker 失败时，无页面也必须继续产品恢复；
      * 既有 sys_timer 回调只协调所有者完成，不等待也不使用 SDK 解码器。 */
     music_service_get_snapshot(&music);
@@ -885,14 +961,13 @@ d_err_t product_ui_media_runtime_start(void)
     return result;
 }
 
-/**
- * @brief 查询产品媒体协调器已启动且没有保留的音量故障。
- */
+/** @brief 读取媒体协调器就绪快照；完整合同见 product_ui_media_runtime.h。 */
 uint8_t product_ui_media_runtime_ready(void)
 {
     uint8_t ready;
     spin_lock(&s_media_lock);
-    ready = s_media_startup.is_ready && !s_media_volume.has_fault;
+    ready = s_media_startup.bind_state == PRODUCT_MEDIA_BIND_BOUND &&
+        s_media_startup.is_ready && !s_media_volume.has_fault;
     spin_unlock(&s_media_lock);
     return ready;
 }

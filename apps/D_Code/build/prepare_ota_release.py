@@ -11,16 +11,47 @@ import struct
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[3]
-OUT = ROOT / "apps/D_Code/build/out/product_ui_ota"
+BUILD_OUT = ROOT / "apps/D_Code/build/out"
+OUT = BUILD_OUT / "product_ui_ota"
 
 
-def owned(path, task=True):
-    """校验并解析本任务拥有的输出路径。"""
-    path = path.resolve()
-    boundary = OUT.resolve() if task else (ROOT / "apps/D_Code/build/out").resolve()
-    if not path.is_relative_to(boundary) or path == boundary:
-        raise ValueError("output must be inside the OTA task directory")
+def _reject_link(item):
+    """拒绝重定向路径以及可通过另一个文件名改写原件的硬链接。"""
+    if item.is_symlink() or item.is_junction() or (item.is_file() and item.stat().st_nlink > 1):
+        raise ValueError(f"output contains a filesystem link: {item}")
+
+
+def _unlinked_path(path):
+    """先从根逐级检查原路径，再归一化 Make 使用的相对路径。"""
+    path = path.absolute()
+    for item in (*reversed(path.parents), path):
+        _reject_link(item)
+    normalized = Path(os.path.abspath(path))
+    if path.resolve() != normalized:
+        raise ValueError("output path redirects to another location")
+    return normalized
+
+
+def owned(path, task=True, *, task_root=OUT):
+    """发布默认限定在 product_ui_ota；显式夹具根和所有输出都须严格位于工程 build/out 内。"""
+    path = _unlinked_path(path)
+    if BUILD_OUT not in path.parents or path == OUT:
+        raise ValueError("output must be below this project's build/out")
+    if task:
+        boundary = _unlinked_path(task_root)
+        if BUILD_OUT not in boundary.parents or boundary not in path.parents:
+            raise ValueError("output must be inside the OTA task directory")
     return path
+
+
+def check_output_links(output):
+    """先检查再进入子目录，不跟随链接，也不忽略无法遍历的目录。"""
+    pending = [output]
+    while pending:
+        item = pending.pop()
+        _reject_link(item)
+        if item.is_dir():
+            pending.extend(item.iterdir())
 
 
 def replace_field(text, name, value):
@@ -123,11 +154,11 @@ def release_settings(config):
     return {"keep_vm": keep, "boot_version": boot, "firmware_version": version}
 
 
-def prepare(args):
+def prepare(args, *, task_root=OUT):
     # 创建任何输出文件之前拒绝不完整或无效的布局输入。
     """先核对布局与成功构建回执，再冻结 OTA 输入并校验包结构；不执行下载器。"""
     validate_vm_candidate(args.vm_address, args.vm_length)
-    output = owned(args.output)
+    output = owned(args.output, task_root=task_root)
     receipt_path = args.build_result.resolve()
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     config = receipt["config"]
@@ -148,9 +179,7 @@ def prepare(args):
     output.mkdir(parents=True, exist_ok=True)
     if (output / "release_inputs.json").exists():
         raise ValueError("release inputs are frozen; choose a new reviewed release directory")
-    for item in output.rglob("*"):
-        if item.is_symlink() or item.is_junction():
-            raise ValueError("release output contains a filesystem link")
+    check_output_links(output)
     temporary = output / "tmp"; temporary.mkdir(exist_ok=True)
     environment = os.environ | {key: str(temporary) for key in ("TEMP", "TMP", "TMPDIR")}
     chunks = []
@@ -161,7 +190,7 @@ def prepare(args):
         chunks.append(destination.read_bytes())
     (output / "app.bin").write_bytes(b"".join(chunks))
     for section in ("text", "data", "dynamic_data", "ram0_data", "cache_ram_data"):
-        owned(temporary / (section + ".bin")).unlink()
+        owned(temporary / (section + ".bin"), task_root=output).unlink()
     text = ini.read_text(encoding="utf-8")
     text = replace_field(text, "BR22_TWS_VERSION", str(settings["boot_version"]))
     if args.vm_address is not None:

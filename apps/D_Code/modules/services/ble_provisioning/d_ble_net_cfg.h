@@ -10,6 +10,25 @@
 
 struct sys_event;
 
+/** @brief AE82 JSON 应答累计计数，按 uint32_t 自然回绕。 */
+typedef struct {
+    uint32_t attempted;     /**< 已进入发送流程，含尚未返回的调用。 */
+    uint32_t accepted;      /**< 底层受理，未确认手机收包。 */
+    uint32_t invalid_input; /**< 空指针或输入过长。 */
+    uint32_t encrypt_fail;  /**< 加密失败或输出长度无效。 */
+    uint32_t no_conn;       /**< 无连接或目标会话失效。 */
+    uint32_t no_ccc;        /**< 手机未订阅。 */
+    uint32_t buff_full;     /**< 底层发送缓冲已满。 */
+    uint32_t send_err;      /**< 其他提交错误。 */
+} d_ble_send_stats_t;
+
+/**
+ * @brief 读取发送统计快照，不清零。
+ * @param[out] out 调用方提供的结构体，空指针时忽略。
+ * @note 输入或加密失败不计入 attempted。
+ */
+void d_ble_net_cfg_get_send_stats(d_ble_send_stats_t *out);
+
 /**
  * @brief 声明 SDK 配网连接入口，实现在 SDK 配网模块。
  * @note 此处仅保留兼容声明，不代表本文件提供实现。
@@ -36,6 +55,18 @@ void bt_ble_init(void);
  */
 void bt_ble_exit(void);
 /**
+ * @brief 读取当前 GATT 会话代次。
+ * @return 未连接返回 0，重连后即使句柄复用也分配新代次。
+ */
+uint32_t d_ble_net_cfg_get_session_gen(void);
+/**
+ * @brief 按 WiFi 状态更新广播意图，无连接时立即应用。
+ * @param[in] enable 非零要求广播，零禁止断连后自动重开。
+ * @param[in] session_gen 仅允许断开此代次的连接，零表示保留现有连接。
+ * @note 其他会话保持连接，断连后按最新意图恢复广播。
+ */
+void d_ble_net_cfg_set_wifi_adv(uint8_t enable, uint32_t session_gen);
+/**
  * @brief 保存配网广播意图，并在有连接时等待断连后重开。
  * @param[in] enable 非零要求广播，0 禁止断连后自动重开。
  * @note 有 GATT 连接时先提交断连，不表示函数返回即已广播。
@@ -52,9 +83,10 @@ void ble_app_disconnect(void);
 void ble_cfg_net_result_notify(int event);
 /**
  * @brief 格式化并尝试发送含 MAC、可选 UUID 与批次的成功响应。
+ * @param[in] session_gen 受理配网时的会话代次，过期时不下发。
  * @return 格式化成功返回0，不代表手机已收到；格式化失败或截断返回-1且不发送部分JSON。
  */
-int ble_connected_net_notify(void);
+int ble_connected_net_notify(uint32_t session_gen);
 /**
  * @brief 弱实现按明文复制接收内容，可由产品覆盖。
  * @param[in] in 非空输入缓冲。
@@ -82,5 +114,12 @@ int d_ble_encrypt(const uint8_t *in, uint16_t in_len,
  * @param[in] json_str 调用期间稳定的零结尾输入，超过192字节或加密失败时不发送。
  */
 void d_ble_send_json_response(const char *json_str);
+/**
+ * @brief 仅向指定会话尝试发送一次 JSON 应答。
+ * @param[in] session_gen 非零目标代次，提交时再次核对。
+ * @param[in] json_str 调用期间稳定的零结尾输入，最多 192 字节。
+ * @note 不重试，底层受理不代表手机收到。
+ */
+void d_ble_send_session_response(uint32_t session_gen, const char *json_str);
 
 #endif /* D_BLE_NET_CFG_H */

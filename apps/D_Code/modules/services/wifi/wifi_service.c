@@ -115,14 +115,33 @@ static OS_SEM s_wifi_worker_wake;
 static uint8_t s_wifi_operation_gate_ready;
 static uint8_t s_wifi_worker_wake_ready;
 typedef struct {
-    wifi_service_request_t payload;
-    wifi_service_request_snapshot_t snapshot;
-    uint32_t next_id;
-    uint8_t enabled;
-    uint8_t worker_started;
-    uint8_t radio_ready;
+    wifi_service_request_t payload;             /* 前台自有副本，完成时清除。 */
+    wifi_service_request_snapshot_t snapshot; /* 当前请求与最近一次前台完成。 */
+    uint32_t next_id;                         /* 最近分配的前台编号，回绕跳过零。 */
+    uint8_t enabled;                          /* 服务允许受理及消费排队请求。 */
+    uint8_t worker_started;                   /* 工作任务及同步对象已发布。 */
+    uint8_t radio_ready;                      /* 无线启动阶段已完成。 */
 } wifi_request_context_t;
 static wifi_request_context_t s_request;
+
+/* 操作门只允许一个执行者。BLE 载荷归还后，结果身份仍保留给事件消费者。 */
+typedef enum {
+    WIFI_BLE_CONNECT_IDLE = 0, /* 无待执行载荷，不代表链路空闲。 */
+    WIFI_BLE_CONNECT_QUEUED,   /* 已占门，关闭服务可取消。 */
+    WIFI_BLE_CONNECT_RUNNING   /* 工作任务借用凭据，返回前禁止清除。 */
+} wifi_ble_connect_phase_e;
+
+typedef struct {
+    wifi_ble_connect_phase_e phase; /* 仅在状态锁内转移槽所有权。 */
+    char ssid[WIFI_SSID_MAXLEN];    /* 完整零结尾的目标原始字节。 */
+    char pwd[WIFI_PWD_MAXLEN];      /* 仅供本次提交使用，归还时清零。 */
+} wifi_ble_connect_t;
+static wifi_ble_connect_t s_ble_connect;
+static wifi_service_ble_result_t s_ble_result; /* 状态锁保护，链路状态在读取时补齐。 */
+static uint32_t s_ble_request_id; /* 独立编号，取消排队也不退回。 */
+#if D_FEATURE_BLE_PROVISION
+static uint32_t s_ble_result_pending_id; /* 待工作任务复核的终态请求编号，零表示无待办。 */
+#endif
 
 static d_err_t wifi_service_reconnect_saved_execute(void);
 static d_err_t wifi_service_forget_saved_execute(void);
@@ -152,6 +171,17 @@ static void wifi_svc_lock(void)
     if (s_wifi_svc_mutex_ready != 0U) {
         os_mutex_pend(&s_wifi_svc_mutex, 0);
     }
+}
+
+/**
+ * @brief 尝试取得短状态锁，不等待持锁者。
+ * @return 已取得或互斥量尚未建立返回 1，锁忙返回 0。
+ * @note 与 wifi_svc_lock 的初始化语义一致，成功后配对调用 wifi_svc_unlock。
+ */
+static uint8_t wifi_svc_try_lock(void)
+{
+    if (s_wifi_svc_mutex_ready == 0U) return 1U;
+    return os_mutex_accept(&s_wifi_svc_mutex) == 0 ? 1U : 0U;
 }
 
 /**
@@ -204,6 +234,37 @@ static d_err_t wifi_svc_operation_begin(void)
     enabled = s_request.enabled;
     wifi_svc_unlock();
     if (!enabled) {
+        os_sem_post(&s_wifi_operation_gate);
+        return D_ERR_NOT_READY;
+    }
+    return D_OK;
+}
+
+/**
+ * @brief 在不等待状态锁和操作门的前提下取得 BLE 配置占用。
+ * @return 成功返回 D_OK，锁或门忙返回 D_ERR_BUSY，未就绪或已关闭返回 D_ERR_NOT_READY。
+ * @note 首次检查后先释放状态锁再取门，门内复核失败立即归还占用。
+ */
+static d_err_t wifi_svc_operation_try_begin(void)
+{
+    uint8_t is_enabled; /* 取门前后分别采样，关闭可发生在两次检查之间。 */
+
+    if (!s_request.worker_started || !s_wifi_operation_gate_ready || !s_wifi_svc_mutex_ready) {
+        return D_ERR_NOT_READY;
+    }
+    if (!wifi_svc_try_lock()) return D_ERR_BUSY;
+    is_enabled = s_request.enabled;
+    wifi_svc_unlock();
+    if (!is_enabled) return D_ERR_NOT_READY;
+
+    if (os_sem_accept(&s_wifi_operation_gate) != 0) return D_ERR_BUSY;
+    if (!wifi_svc_try_lock()) {
+        os_sem_post(&s_wifi_operation_gate);
+        return D_ERR_BUSY;
+    }
+    is_enabled = s_request.enabled;
+    wifi_svc_unlock();
+    if (is_enabled == 0U) {
         os_sem_post(&s_wifi_operation_gate);
         return D_ERR_NOT_READY;
     }
@@ -343,7 +404,19 @@ static void wifi_service_request_finish(uint32_t id, d_err_t result)
 }
 
 /**
- * @brief 关闭前台受理并以 NOT_READY 结算排队请求。
+ * @brief 清除 BLE 请求身份及尚未取走的终态，已取走的编号由桥接层复核。
+ * @note 持有状态锁调用，不改变在途载荷、操作门和请求编号计数器。
+ */
+static void wifi_svc_reset_ble_result_locked(void)
+{
+    memset(&s_ble_result, 0, sizeof(s_ble_result));
+#if D_FEATURE_BLE_PROVISION
+    s_ble_result_pending_id = 0U;
+#endif
+}
+
+/**
+ * @brief 关闭受理，前台排队请求以 NOT_READY 结算，BLE 排队请求直接清除。
  * @note 执行中请求保留占用至真实返回，不销毁同步对象。
  */
 static void wifi_service_request_close(void)
@@ -356,17 +429,26 @@ static void wifi_service_request_close(void)
         wifi_service_request_complete_locked(D_ERR_NOT_READY);
         release = 1U;
     }
+    /* 执行者仍需用原请求编号结算提交失败，关闭前的链路终态不能跨重启投递。 */
+    const uint32_t running_id = s_ble_connect.phase == WIFI_BLE_CONNECT_RUNNING ?
+        s_ble_result.request_id : 0U;
+    wifi_svc_reset_ble_result_locked();
+    s_ble_result.request_id = running_id;
+    if (s_ble_connect.phase == WIFI_BLE_CONNECT_QUEUED) {
+        /* 清除凭据并回到 IDLE。RUNNING 的载荷仍由 wifi_task 借用。 */
+        memset(&s_ble_connect, 0, sizeof(s_ble_connect));
+        release = 1U;
+    }
     wifi_svc_unlock();
     if (release) wifi_svc_operation_end();
 }
 
-/**
- * @brief 读取用于前端快速拒绝的配置屏障视图；完整合同见 wifi_service.h。
- */
+/** @brief 非阻塞查询配置屏障；完整合同见 wifi_service.h。 */
 uint8_t wifi_service_configuration_is_held(void)
 {
     uint8_t held;
-    wifi_svc_lock();
+    if (!s_request.worker_started) return 0U;
+    if (!wifi_svc_try_lock()) return 1U;
     held = s_configuration_held;
     wifi_svc_unlock();
     return held;
@@ -375,11 +457,17 @@ uint8_t wifi_service_configuration_is_held(void)
 /**
  * @brief 取得连接序列锁并拒绝已经冻结的配置。
  * @return 成功返回 D_OK 且持有 connect_seq；冻结返回 D_ERR_BUSY 并已解锁。
+ * @note 兼容同步路径等待短状态锁，只在确认已冻结时拒绝。
  */
 static d_err_t wifi_svc_configuration_lock(void)
 {
+    uint8_t held;
+
     wifi_svc_connect_seq_lock();
-    if (wifi_service_configuration_is_held()) {
+    wifi_svc_lock();
+    held = s_configuration_held;
+    wifi_svc_unlock();
+    if (held) {
         wifi_svc_connect_seq_unlock();
         return D_ERR_BUSY;
     }
@@ -501,6 +589,36 @@ static int wifi_syscfg_ok(int ret)
 {
     return (ret > 0) ? 1 : 0;
 }
+
+#if D_FEATURE_BLE_PROVISION
+/**
+ * @brief 在活动尝试失效前登记匹配的 BLE 终态。
+ * @param[in] attempt 已确认成功或失败的尝试编号。
+ * @return 已登记待复核请求返回 1，否则返回 0。
+ * @note 持有状态锁调用，与链路状态一同发布。不得在锁内发送或唤醒。
+ */
+static uint8_t wifi_svc_queue_ble_result_locked(uint32_t attempt)
+{
+    if (!s_request.enabled || !s_ble_result.request_id ||
+        attempt != s_ble_result.attempt_id || !wifi_svc_attempt_live_locked(attempt)) {
+        return 0U;
+    }
+    s_ble_result.completed_attempt = attempt;
+    s_ble_result_pending_id = s_ble_result.request_id;
+    return 1U;
+}
+
+/**
+ * @brief 在锁外通知工作任务复核 BLE 终态，唤醒失败时保留待办供定时检查。
+ * @param[in] queued 非零表示本次登记了终态。
+ */
+static void wifi_svc_wake_ble_result(uint8_t queued)
+{
+    if (queued && os_sem_post(&s_wifi_worker_wake) != 0) {
+        LOGW(TAG, "BLE result wake deferred");
+    }
+}
+#endif
 
 /**
  * @brief 推进非零凭据代次，使旧异步保存失效。
@@ -1232,6 +1350,12 @@ static uint32_t wifi_service_arm_connect_attempt_locked(const char *ssid)
     if (s_connect_attempt_id == 0U) {
         s_connect_attempt_id = 1U;
     }
+#if D_FEATURE_BLE_PROVISION
+    /* 非 BLE 新尝试替代已绑定的旧结果，但 SDK 自主重连不能夺走尚未执行的请求。 */
+    if (s_ble_result.attempt_id != 0U || s_ble_result.is_submit_failed) {
+        wifi_svc_reset_ble_result_locked();
+    }
+#endif
     s_active_connect_attempt = s_connect_attempt_id;
     /* 失败与 DHCP 终态等待 enter_sta_mode 绑定 s_enter_attempt 后才处理。 */
     s_enter_attempt = 0U;
@@ -1366,29 +1490,27 @@ static void wifi_service_switch_enter_new(void)
  * @param[in] save_on_success 非零在 DHCP 成功后保存到应用 VM。
  * @param[in] allow_override 非零允许替换旧尝试。
  * @return 目标受理返回 D_OK；无效目标、无线未就绪或配置冲突返回相应错误。
- * @note 内部取得 connect_seq；D_OK 不代表关联或 DHCP 完成。
+ * @note 调用者已持有操作门，允许等待连接序列锁及状态锁。进入 SDK 前复核尝试编号。
  */
 static d_err_t wifi_service_start_connect(const char *ssid, const char *pwd,
-                                          uint8_t save_on_success,
-                                          uint8_t allow_override)
+                                          uint8_t save_on_success, uint8_t allow_override)
 {
-    uint8_t need_leave_old = 0U;
-    uint8_t defer_enter = 0U;
-    uint8_t stop_eligible;
-    uint32_t arm_token = 0U;
+    const uint8_t is_ssid_invalid = (ssid == NULL) || (ssid[0] == '\0');
+    uint8_t need_leave_old = 0U; /* 必须先请求旧 STA 退出。 */
+    uint8_t defer_enter = 0U;    /* 由工作任务在退出确认后进入新目标。 */
+    uint8_t is_override = 0U;
+    uint8_t stop_eligible;       /* 未关联旧链路才可用 STOP 确认退出。 */
+    uint32_t arm_token = 0U;     /* 本次认领的尝试编号，进入前再次复核。 */
     enum wifi_sta_connect_state sdk_state;
     char local_ssid[WIFI_SSID_MAXLEN];
     char local_pwd[WIFI_PWD_MAXLEN];
 
-    if ((ssid == NULL) || (ssid[0] == '\0')) {
-        wifi_service_status_set(WIFI_SERVICE_CONN_ERROR,
-                                WIFI_SERVICE_ERR_NOT_FOUND, "");
-        return D_ERR_INVALID_ARG;
-    }
-    if (!wifi_is_on()) {
-        wifi_service_status_set(WIFI_SERVICE_CONN_ERROR,
-                                WIFI_SERVICE_ERR_NOT_READY, ssid);
-        return D_ERR_NOT_READY;
+    if (is_ssid_invalid || !wifi_is_on()) {
+        const wifi_service_conn_error_t error = is_ssid_invalid ? WIFI_SERVICE_ERR_NOT_FOUND
+                                                            : WIFI_SERVICE_ERR_NOT_READY;
+        const char *target = is_ssid_invalid ? "" : ssid;
+        wifi_service_status_set(WIFI_SERVICE_CONN_ERROR, error, target);
+        return is_ssid_invalid ? D_ERR_INVALID_ARG : D_ERR_NOT_READY;
     }
 
     memset(local_ssid, 0, sizeof(local_ssid));
@@ -1398,7 +1520,9 @@ static d_err_t wifi_service_start_connect(const char *ssid, const char *pwd,
         strncpy(local_pwd, pwd, sizeof(local_pwd) - 1U);
     }
 
-    if (wifi_svc_configuration_lock() != D_OK) return D_ERR_BUSY;
+    if (wifi_svc_configuration_lock() != D_OK) {
+        return D_ERR_BUSY;
+    }
 
     /* 服务元数据可能晚于 SDK 自主重连；重新进入前，现有切网握手也必须接管该真实旧连接。 */
     sdk_state = wifi_get_sta_connect_state();
@@ -1424,7 +1548,7 @@ static d_err_t wifi_service_start_connect(const char *ssid, const char *pwd,
             LOGW(TAG, "WiFi connect busy, reject ssid=%s", ssid);
             return D_ERR_BUSY;
         }
-        LOGW(TAG, "WiFi connect override (busy/switch): ssid=%s", ssid);
+        is_override = 1U;
         /* 工作任务等待 connect_seq 时回调可能已确认旧链路退出，不能再等待第二次退出。 */
         need_leave_old = s_switch_phase != WIFI_SWITCH_OLD_DISCONNECTED;
         defer_enter = need_leave_old;
@@ -1433,7 +1557,6 @@ static d_err_t wifi_service_start_connect(const char *ssid, const char *pwd,
     } else if (s_wifi_status.state == WIFI_SERVICE_CONN_CONNECTED ||
                sdk_state == WIFI_STA_CONNECT_SUCC ||
                sdk_state == WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
-        LOGW(TAG, "WiFi connect switch from CONNECTED: ssid=%s", ssid);
         need_leave_old = 1U;
         defer_enter = 1U;
     }
@@ -1450,6 +1573,12 @@ static d_err_t wifi_service_start_connect(const char *ssid, const char *pwd,
         strncpy(s_pending_pwd, s_connect_pwd, sizeof(s_pending_pwd) - 1U);
     }
     arm_token = wifi_service_arm_connect_attempt_locked(local_ssid);
+#if D_FEATURE_BLE_PROVISION
+    /* 操作门保证只有借用 BLE 槽的执行者能在 RUNNING 阶段提交新目标。 */
+    if (s_request.enabled && s_ble_connect.phase == WIFI_BLE_CONNECT_RUNNING) {
+        s_ble_result.attempt_id = arm_token;
+    }
+#endif
 
     if (defer_enter != 0U) {
         memset(s_switch_ssid, 0, sizeof(s_switch_ssid));
@@ -1463,6 +1592,11 @@ static d_err_t wifi_service_start_connect(const char *ssid, const char *pwd,
     }
     wifi_svc_unlock();
 
+    if (is_override) {
+        LOGW(TAG, "WiFi connect override (busy/switch): ssid=%s", ssid);
+    } else if (need_leave_old) {
+        LOGW(TAG, "WiFi connect switch from CONNECTED: ssid=%s", ssid);
+    }
     if (need_leave_old != 0U) {
         /* 这里只撤销旧 STA，不轮询 SDK 状态后直接进入新目标。SDK 可能先报告 DISCONNECT，
  * 但 STA_DISCONNECT 事件仍在途；过早进入会清掉切网状态，使迟到事件取消新尝试。
@@ -1477,6 +1611,7 @@ static d_err_t wifi_service_start_connect(const char *ssid, const char *pwd,
     wifi_sdk_clear_pmk_cache();
     wifi_sdk_claim_sta_target(local_ssid, local_pwd);
 
+    /* 目标认领期间可能已发生撤销，进入 STA 前再检查尝试编号。 */
     wifi_svc_lock();
     if (wifi_svc_attempt_live_locked(arm_token) == 0U) {
         wifi_svc_unlock();
@@ -1599,6 +1734,9 @@ static d_err_t wifi_service_clear_saved_credentials_inner(uint8_t take_seq)
     }
 
     wifi_svc_lock();
+#if D_FEATURE_BLE_PROVISION
+    wifi_svc_reset_ble_result_locked();
+#endif
     wifi_svc_switch_cancel_locked();
     wifi_svc_bump_cred_epoch_locked();
     wifi_service_clear_pending();
@@ -1660,6 +1798,9 @@ static d_err_t wifi_service_disconnect_for_reconfig_inner(uint8_t take_seq)
     }
 
     wifi_svc_lock();
+#if D_FEATURE_BLE_PROVISION
+    wifi_svc_reset_ble_result_locked();
+#endif
     already_down =
         (s_wifi_status.state == WIFI_SERVICE_CONN_DISCONNECTED) ? 1U : 0U;
     /* clear_saved 已移除意图时不重复推进代次。先发布 DISCONNECTED，
@@ -1765,6 +1906,7 @@ void wifi_sta_connect(char *ssid, char *pwd, char save)
 //                              LAN 配置                                            //
 //*********************************************************************************//
 
+#if (WIFI_RUN_MODE == WIFI_RUN_MODE_AP)
 /**
  * @brief 为 AP 模式配置编译固定的局域网地址及 DHCP 地址。
  */
@@ -1786,6 +1928,7 @@ static void wifi_set_lan_setting_info(void)
     };
     net_set_lan_info(&lan_setting_info);
 }
+#endif
 
 //*********************************************************************************//
 //                              STA 重连                                            //
@@ -2024,6 +2167,9 @@ static void wifi_service_notify_dhcp_success(void)
              (unsigned)attempt);
         return;
     }
+#if D_FEATURE_BLE_PROVISION
+    const uint8_t wake_ble = wifi_svc_queue_ble_result_locked(attempt);
+#endif
     s_active_connect_attempt = 0U;
     s_enter_attempt = 0U;
     ssid = (ssid_local[0] != '\0') ? ssid_local : NULL;
@@ -2034,6 +2180,9 @@ static void wifi_service_notify_dhcp_success(void)
         s_wifi_status_version++;
     }
     wifi_svc_unlock();
+#if D_FEATURE_BLE_PROVISION
+    wifi_svc_wake_ble_result(wake_ble);
+#endif
 
     LOGI(TAG, "DHCP success, network ready!");
     net.arg = "net";
@@ -2092,6 +2241,10 @@ static void wifi_service_notify_disconnect(void)
         return;
     }
 
+#if D_FEATURE_BLE_PROVISION
+    /* 旧 STA 的退出不能取消尚未认领的新请求。 */
+    if (s_ble_result.attempt_id != 0U) wifi_svc_reset_ble_result_locked();
+#endif
     wifi_svc_invalidate_attempt_locked();
     wifi_svc_switch_cancel_locked();
     wifi_service_status_set_locked(WIFI_SERVICE_CONN_DISCONNECTED,
@@ -2134,11 +2287,17 @@ static void wifi_service_set_connect_error_for_enter_attempt(
         wifi_svc_unlock();
         return;
     }
+#if D_FEATURE_BLE_PROVISION
+    const uint8_t wake_ble = wifi_svc_queue_ble_result_locked(attempt);
+#endif
     wifi_svc_switch_cancel_locked();
     wifi_svc_invalidate_attempt_locked();
     wifi_service_clear_pending();
     wifi_service_status_set_locked(WIFI_SERVICE_CONN_ERROR, error, NULL);
     wifi_svc_unlock();
+#if D_FEATURE_BLE_PROVISION
+    wifi_svc_wake_ble_result(wake_ble);
+#endif
     /* 锁外清理错误密码对应的 SDK 默认和 PMK，避免影响之后的正确连接；目标认领不能遗留错误存储。 */
     wifi_sdk_rollback_sta_default_after_fail();
 }
@@ -2258,11 +2417,16 @@ static int wifi_event_callback(void *network_ctx, enum WIFI_EVENT event)
  */
 static void on_ble_wifi_cfg_request(const d_event_t *evt, void *ctx)
 {
-    if (evt->id != EVT_BLE_WIFI_CFG_REQUEST) return;
+    if (evt == NULL || evt->id != EVT_BLE_WIFI_CFG_REQUEST ||
+        evt->data == NULL || evt->data_len < sizeof(wifi_cfg_t)) {
+        return;
+    }
     const wifi_cfg_t *cfg = (const wifi_cfg_t *)evt->data;
-    if (!cfg) return;
-
-    LOGI(TAG, "收到 BLE 配网请求: ssid=%s", cfg->ssid);
+    if (cfg->ssid[0] == '\0' || memchr(cfg->ssid, 0, sizeof(cfg->ssid)) == NULL ||
+        memchr(cfg->pwd, 0, sizeof(cfg->pwd)) == NULL) {
+        return;
+    }
+    LOGI(TAG, "收到 BLE 配网请求");
     wifi_service_sta_connect(cfg->ssid, cfg->pwd);
 }
 
@@ -2408,6 +2572,9 @@ static void wifi_service_connect_watchdog_tick(uint32_t elapsed_ms)
     uint8_t force_invalidate = 0U;
     uint32_t stall_enter = 0U;
     uint32_t cancelled_attempt = 0U;
+#if D_FEATURE_BLE_PROVISION
+    uint8_t wake_ble = 0U;
+#endif
 
     wifi_svc_lock();
     if (s_switch_phase == WIFI_SWITCH_OLD_DISCONNECTED) {
@@ -2425,6 +2592,9 @@ static void wifi_service_connect_watchdog_tick(uint32_t elapsed_ms)
             wifi_svc_unlock();
             return;
         }
+#if D_FEATURE_BLE_PROVISION
+        wake_ble = wifi_svc_queue_ble_result_locked(s_switch_arm_token);
+#endif
         wifi_svc_switch_cancel_locked();
         wifi_service_clear_pending();
         wifi_svc_invalidate_attempt_locked();
@@ -2433,6 +2603,9 @@ static void wifi_service_connect_watchdog_tick(uint32_t elapsed_ms)
             WIFI_SERVICE_CONN_ERROR,
             WIFI_SERVICE_ERR_SWITCH_DISCONNECT_TIMEOUT, NULL);
         wifi_svc_unlock();
+#if D_FEATURE_BLE_PROVISION
+        wifi_svc_wake_ble_result(wake_ble);
+#endif
 
         /* 破坏性 SDK 撤销由 connect_seq 序列化，并复核没有新活动尝试；BLE 覆盖可能在失效后先完成。 */
         wifi_svc_connect_seq_lock();
@@ -2473,6 +2646,9 @@ static void wifi_service_connect_watchdog_tick(uint32_t elapsed_ms)
     /* enter_attempt==0 表示已分配但未绑定进入；正常进入错误处理会无操作，因此这里强制失效。 */
     if (s_enter_attempt == 0U) {
         force_invalidate = 1U;
+#if D_FEATURE_BLE_PROVISION
+        wake_ble = wifi_svc_queue_ble_result_locked(s_active_connect_attempt);
+#endif
         wifi_svc_switch_cancel_locked();
         wifi_service_clear_pending();
         wifi_svc_invalidate_attempt_locked();
@@ -2482,6 +2658,9 @@ static void wifi_service_connect_watchdog_tick(uint32_t elapsed_ms)
     }
     do_stall_abort = 1U;
     wifi_svc_unlock();
+#if D_FEATURE_BLE_PROVISION
+    if (force_invalidate) wifi_svc_wake_ble_result(wake_ble);
+#endif
 
     if (do_stall_abort == 0U) {
         return;
@@ -2511,6 +2690,9 @@ static void wifi_service_connect_watchdog_tick(uint32_t elapsed_ms)
             return;
         }
         /* 先失效再撤销 SDK，防止迟到 DHCP 回调发布在线。 */
+#if D_FEATURE_BLE_PROVISION
+        wake_ble = wifi_svc_queue_ble_result_locked(stall_enter);
+#endif
         wifi_svc_switch_cancel_locked();
         wifi_svc_invalidate_attempt_locked();
         wifi_service_clear_pending();
@@ -2523,6 +2705,9 @@ static void wifi_service_connect_watchdog_tick(uint32_t elapsed_ms)
     wifi_service_abort_sdk_connect();
     wifi_sdk_rollback_sta_default_after_fail();
     wifi_svc_connect_seq_unlock();
+#if D_FEATURE_BLE_PROVISION
+    if (!force_invalidate) wifi_svc_wake_ble_result(wake_ble);
+#endif
 }
 
 /**
@@ -2562,13 +2747,70 @@ static void wifi_task(void *priv)
 //                              公共 API                                            //
 //*********************************************************************************//
 
-/**
- * @brief 提交可替换旧尝试的选网意图，复用先断后连流程；完整合同见 wifi_service.h。
- */
+/** @brief 非阻塞受理 BLE 选网请求；完整合同见 wifi_service.h。 */
 d_err_t wifi_service_connect_ui(const char *ssid, const char *pwd)
 {
-    /* 显式选网与配网共用延迟断连握手以替换后台连接，保存的凭据继续保留。 */
-    return wifi_service_connect_sync(ssid, pwd, 1U, 1U);
+    const char *ssid_end;
+    const char *pwd_end;
+    d_err_t result;
+
+    if (ssid == NULL || ssid[0] == '\0') {
+        return D_ERR_INVALID_ARG;
+    }
+    if (pwd == NULL) pwd = "";
+    ssid_end = memchr(ssid, 0, WIFI_SSID_MAXLEN);
+    pwd_end = memchr(pwd, 0, WIFI_PWD_MAXLEN);
+    if (ssid_end == NULL || pwd_end == NULL) return D_ERR_INVALID_ARG;
+
+    result = wifi_svc_operation_try_begin();
+    if (result != D_OK) return result;
+    if (!wifi_is_on()) {
+        if (wifi_svc_try_lock()) {
+            wifi_service_status_set_locked(WIFI_SERVICE_CONN_ERROR, WIFI_SERVICE_ERR_NOT_READY, ssid);
+            wifi_svc_unlock();
+        }
+        wifi_svc_operation_end();
+        return D_ERR_NOT_READY;
+    }
+    if (!wifi_svc_try_lock()) {
+        wifi_svc_operation_end();
+        return D_ERR_BUSY;
+    }
+    if (!s_request.enabled || !s_request.worker_started || !s_request.radio_ready) {
+        result = D_ERR_NOT_READY;
+    } else if (s_configuration_held || wifi_service_request_active_locked() ||
+               s_ble_connect.phase != WIFI_BLE_CONNECT_IDLE) {
+        result = D_ERR_BUSY;
+    } else {
+        memcpy(s_ble_connect.ssid, ssid, (size_t)(ssid_end - ssid) + 1U);
+        memcpy(s_ble_connect.pwd, pwd, (size_t)(pwd_end - pwd) + 1U);
+        if (++s_ble_request_id == 0U) {
+            s_ble_request_id = 1U;
+        }
+        wifi_svc_reset_ble_result_locked();
+        s_ble_result.request_id = s_ble_request_id;
+        s_ble_connect.phase = WIFI_BLE_CONNECT_QUEUED;
+    }
+    wifi_svc_unlock();
+    if (result != D_OK) {
+        wifi_svc_operation_end();
+        return result;
+    }
+
+    /* 通知丢失时由 wifi_task 的一秒有限等待兜底，已受理的载荷仍然有效。 */
+    if (os_sem_post(&s_wifi_worker_wake) != 0) LOGW(TAG, "ble connect wake deferred");
+    return D_OK;
+}
+
+/** @brief 复制 BLE 请求与链路结果；完整合同见 wifi_service.h。 */
+void wifi_service_get_ble_result(wifi_service_ble_result_t *result)
+{
+    if (result == NULL) return;
+    wifi_svc_lock();
+    *result = s_ble_result;
+    result->state = s_wifi_status.state;
+    result->error = s_wifi_status.error;
+    wifi_svc_unlock();
 }
 
 /**
@@ -2699,8 +2941,8 @@ d_err_t wifi_service_scan_start(void)
 }
 
 /**
- * @brief 在持久 WiFi 任务中执行一条自有请求并发布真实提交结果。
- * @note 操作占用跨 SDK、VM 与 BLE 清理保留，payload 为静态自有副本。
+ * @brief 在 wifi_task 中优先执行前台请求，否则消费独立的 BLE 连接槽。
+ * @note 操作门跨执行保留。只有前台请求发布完成快照，BLE 提交错误不产生密码错误事件。
  */
 static void wifi_service_request_process(void)
 {
@@ -2708,8 +2950,39 @@ static void wifi_service_request_process(void)
     d_err_t result;
     wifi_service_request_kind_e kind;
     wifi_svc_lock();
-    if (!s_request.enabled || s_request.snapshot.phase != WIFI_SERVICE_REQUEST_QUEUED) {
+    if (!s_request.enabled) {
         wifi_svc_unlock();
+        return;
+    }
+    if (s_request.snapshot.phase != WIFI_SERVICE_REQUEST_QUEUED) {
+        if (s_ble_connect.phase != WIFI_BLE_CONNECT_QUEUED) {
+#if D_FEATURE_BLE_PROVISION
+            const uint32_t pending_id = s_ble_result_pending_id;
+            s_ble_result_pending_id = 0U;
+#endif
+            wifi_svc_unlock();
+#if D_FEATURE_BLE_PROVISION
+            if (pending_id != 0U) ble_service_wifi_result_poll(pending_id);
+#endif
+            return;
+        }
+        s_ble_connect.phase = WIFI_BLE_CONNECT_RUNNING;
+        id = s_ble_result.request_id;
+        wifi_svc_unlock();
+
+        result = wifi_service_start_connect(s_ble_connect.ssid, s_ble_connect.pwd, 1U, 1U);
+        wifi_svc_lock();
+        s_ble_result.is_submit_failed = result != D_OK;
+        /* 清零整个槽，销毁凭据并恢复 WIFI_BLE_CONNECT_IDLE。 */
+        memset(&s_ble_connect, 0, sizeof(s_ble_connect));
+        wifi_svc_unlock();
+        wifi_svc_operation_end();
+        if (result != D_OK) {
+            LOGW(TAG, "BLE connect submit failed id=%u rc=%d", (unsigned)id, result);
+#if D_FEATURE_BLE_PROVISION
+            ble_service_wifi_result_poll(id);
+#endif
+        }
         return;
     }
     id = s_request.snapshot.request_id;
@@ -3130,7 +3403,7 @@ d_err_t wifi_service_init(void)
  */
 void wifi_service_deinit(void)
 {
-    /* 排队请求以 NOT_READY 终结；执行中的调用保留占用直到真实返回，不能在其下销毁同步对象。 */
+    /* 取消前台与 BLE 排队请求，执行中的调用保留占用直到真实返回。 */
     wifi_service_request_close();
     d_event_unsubscribe(EVT_BLE_WIFI_CFG_REQUEST, on_ble_wifi_cfg_request);
     d_event_unsubscribe(EVT_WIFI_CONNECTED, on_wifi_connected_save);

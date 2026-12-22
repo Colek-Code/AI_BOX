@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <string.h>
+#include "modules/services/ble_provisioning/d_ble_net_cfg.h"
 extern int printf(const char *, ...);
 extern int snprintf(char *, size_t, const char *, ...);
 extern int vsnprintf(char *, size_t, const char *, va_list);
@@ -13,6 +14,14 @@ typedef uint16_t u16;
 #define ATT_OP_AUTO_READ_CCC 0
 #define log_info(...) ((void)0)
 #include "ble_response_cases.inc"
+static int s_ble_state_lock, mutex, busy, sdk_result, ccc = 1, switch_during_encrypt;
+static uint32_t s_active_session_gen = 7U;
+static uint16_t con_handle = 1U;
+static d_ble_send_stats_t s_send_stats;
+#define spin_lock(p) do { assert(!*(p)); *(p) = 1; } while (0)
+#define spin_unlock(p) do { assert(*(p)); *(p) = 0; } while (0)
+#define os_mutex_accept(p) (assert(!s_ble_state_lock && !*(p)), busy ? -1 : (*(p) = 1, 0))
+#define os_mutex_post(p) do { assert(*(p)); *(p) = 0; } while (0)
 
 static struct { uint32_t before; char bytes[192]; uint32_t after; } reply;
 #define rsp_buf reply.bytes
@@ -46,18 +55,24 @@ static const char *d_ble_get_batch_num(void) { return batch_null ? NULL : batch_
 /** @brief 返回固定公开测试MAC，供真实格式化器执行。 @param[out] mac 六字节输出。 */
 void wifi_get_mac(u8 *mac) { unsigned i; for (i = 0; i < 6U; i++) mac[i] = (u8)i; }
 
-/**
- * @brief 复制调用期负载并计数，不提供无线送达确认。
- * @param[in] handle 须为夹具AE82句柄。
- * @param[in] data 调用期间有效且至少length字节的借用负载。
- * @param[in] length 不得超过192字节。
- * @param[in] kind 须为夹具自动CCC模式。
- * @return 固定零，不代表真实无线写入。
- */
-static int app_send_user_data(int handle, const unsigned char *data, uint16_t length, int kind)
+/** @brief 核对 AE82 订阅查询。 @param[in] handle CCC 句柄。 @return 注入的订阅状态。 */
+static int att_get_ccc_config(int handle)
 {
+    assert(mutex && handle == ATT_CHARACTERISTIC_ae82_01_VALUE_HANDLE + 1);
+    return ccc;
+}
+
+/** @brief 捕获 SDK 提交，检查调用期间已登记尝试。 */
+static int ble_user_cmd_prepare(int cmd, int count, int handle, const u8 *data, u16 length, int kind)
+{
+    d_ble_send_stats_t stats;
+    d_ble_net_cfg_get_send_stats(&stats);
+    assert(stats.attempted == stats.accepted + stats.no_conn + stats.no_ccc +
+           stats.buff_full + stats.send_err + 1U);
+    assert(mutex && cmd == BLE_CMD_ATT_SEND_DATA && count == 4);
     assert(handle == 1 && kind == 0 && length <= sizeof(sent));
-    memcpy(sent, data, length); sent_length = length; sends++; return 0;
+    memcpy(sent, data, length); sent_length = length; sends++;
+    return sdk_result;
 }
 
 #include "ble_default_encrypt.inc"
@@ -70,10 +85,11 @@ static int app_send_user_data(int handle, const unsigned char *data, uint16_t le
  * @param[in,out] capacity 须先传入192；无效长度分支故意返回193但不越界写入。
  * @return 注入错误为-7或-1，其他分支为零；由生产调用者判定能否发送。
  */
-static int d_ble_encrypt(const uint8_t *in, uint16_t length, uint8_t *out, uint16_t *capacity)
+int d_ble_encrypt(const uint8_t *in, uint16_t length, uint8_t *out, uint16_t *capacity)
 {
     encrypts++;
     assert(*capacity == 192U);
+    if (switch_during_encrypt) ++s_active_session_gen;
     if (mode == MODE_FAILURE) return -7;
     if (mode == MODE_INVALID_LENGTH) { *capacity = 193U; return 0; }
     if (mode == MODE_PADDED) {
@@ -87,6 +103,58 @@ static int d_ble_encrypt(const uint8_t *in, uint16_t length, uint8_t *out, uint1
 #include "ble_response_functions.inc"
 #undef snprintf
 
+/** @brief 每步只允许指定分类增长，错误分类不能靠累计总数抵消。 */
+static unsigned check_send_stats(void)
+{
+    d_ble_send_stats_t expected = {0}, observed;
+    static char too_long[194];
+    unsigned checks = 0;
+    memset(too_long, 'x', sizeof(too_long) - 1U);
+#define CHECK_SEND(text, field, attempt, submit) do { \
+    const unsigned before = sends; \
+    d_ble_send_json_response(text); \
+    expected.attempted += (attempt); \
+    expected.field++; \
+    d_ble_net_cfg_get_send_stats(&observed); \
+    assert(!memcmp(&expected, &observed, sizeof(expected))); \
+    assert(!mutex && !s_ble_state_lock && sends == before + (submit)); \
+    ++checks; \
+} while (0)
+    d_ble_net_cfg_get_send_stats(NULL);
+    mode = MODE_PLAIN;
+    CHECK_SEND(NULL, invalid_input, 0, 0);
+    CHECK_SEND(too_long, invalid_input, 0, 0);
+    mode = MODE_FAILURE;
+    CHECK_SEND("{}", encrypt_fail, 0, 0);
+    mode = MODE_INVALID_LENGTH;
+    CHECK_SEND("{}", encrypt_fail, 0, 0);
+    mode = MODE_PLAIN;
+    CHECK_SEND("{}", accepted, 1, 1);
+    con_handle = s_active_session_gen = 0U;
+    CHECK_SEND("{}", no_conn, 1, 0);
+    con_handle = 1U;
+    s_active_session_gen = 8U;
+    switch_during_encrypt = 1;
+    CHECK_SEND("{}", no_conn, 1, 0);
+    switch_during_encrypt = 0;
+    ccc = 0;
+    CHECK_SEND("{}", no_ccc, 1, 0);
+    ccc = 1;
+    sdk_result = BLE_CMD_CCC_FAIL;
+    CHECK_SEND("{}", no_ccc, 1, 1);
+    sdk_result = BLE_BUFFER_FULL;
+    CHECK_SEND("{}", buff_full, 1, 1);
+    sdk_result = BLE_CMD_OPT_FAIL;
+    CHECK_SEND("{}", send_err, 1, 1);
+    sdk_result = APP_BLE_NO_ERROR;
+    busy = 1;
+    CHECK_SEND("{}", send_err, 1, 0);
+    busy = 0;
+    CHECK_SEND("{}", accepted, 1, 1);
+#undef CHECK_SEND
+    return checks;
+}
+
 /** @brief 穷举模型声明的整数域与失败分区，验证生产输出容量和无部分发送。 @return 所有断言通过返回零。 */
 int main(void)
 {
@@ -94,6 +162,7 @@ int main(void)
     unsigned l, c, n, m, i, copied, expected, checks = 0U;
     uint16_t cap;
     int u, b, result;
+    checks += check_send_stats();
     memset(input, 'x', sizeof(input));
     for (l = 0U; l < DIRECT_LENGTH_COUNT; l++) {
         for (c = 0U; c < DIRECT_CAPACITY_COUNT; c++) {
@@ -133,7 +202,7 @@ int main(void)
             /* 字段的固定协议开销独立于生产snprintf返回值。 */
             expected = BASE_RESPONSE_LENGTH + (u > 0 ? (unsigned)u + UUID_FIELD_OVERHEAD : 0U) +
                 (b > 0 ? (unsigned)b + BATCH_FIELD_OVERHEAD : 0U);
-            result = ble_connected_net_notify();
+            result = ble_connected_net_notify(s_active_session_gen);
             assert((result == 0) == (expected < 192U));
             assert(sends == (expected < 192U));
             assert(reply.before == 0x12345678U && reply.after == 0xabcdef12U);
@@ -145,7 +214,7 @@ int main(void)
     for (n = 0U; n < FORMAT_FAIL_COUNT; n++) {
         fail_format_call = format_fail_calls[n];
         format_call = sends = encrypts = 0U;
-        assert(ble_connected_net_notify() == -1);
+        assert(ble_connected_net_notify(s_active_session_gen) == -1);
         assert(!sends && !encrypts);
         checks++;
     }

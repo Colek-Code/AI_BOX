@@ -141,7 +141,7 @@ static d_err_t product_ui_ota_wait(uint32_t timeout)
 static d_err_t product_ui_ota_release(void)
 {
 #if D_PRODUCT_MUSIC_ENABLE
-    if (product_ui_media_maintenance_wait(0U) != D_OK) return D_ERR_BUSY;
+    if (product_ui_media_maintenance_cancel_poll() != D_OK) return D_ERR_BUSY;
 #endif
 #if D_FEATURE_WEBSOCKET
     /* 释放其他所有者前先检查：未结束的传输仍须保留 OTA 占用。 */
@@ -151,15 +151,19 @@ static d_err_t product_ui_ota_release(void)
         if (result != D_OK || !ready) return D_ERR_BUSY;
     }
 #endif
-    if (s_devices_held) {
+    /* Wi-Fi 占用后已申请音乐停止，后续 WebSocket 申请失败时也要等待闹钟收尾。 */
+    if (s_alarm_held && s_wifi_held) {
         product_ui_alarm_snapshot_t alarm;
+        product_ui_alarm_get_snapshot(&alarm);
+        if (alarm.saving || alarm.audio_owned || alarm.stop_mask) return D_ERR_BUSY;
+    }
+    if (s_devices_held) {
         product_ui_pomodoro_snapshot_t pomodoro;
         product_ui_appearance_snapshot_t appearance;
-        product_ui_alarm_get_snapshot(&alarm);
         product_ui_pomodoro_get_snapshot(&pomodoro);
         product_ui_appearance_get_snapshot(&appearance);
         /* 保存失败可在恢复后重试；在途写入或音频停止必须继续保留其所有者至真正完成。 */
-        if (alarm.saving || pomodoro.saving || appearance.is_in_progress ||
+        if (pomodoro.saving || appearance.is_in_progress ||
             appearance.is_pending || d_device_volume_wait_idle(0U) != D_OK ||
             d_local_prompt_wait_stopped(0U) != D_OK) return D_ERR_BUSY;
 #if D_CAMERA_PREVIEW_ENABLE

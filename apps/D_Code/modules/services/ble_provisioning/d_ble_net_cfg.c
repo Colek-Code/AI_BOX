@@ -13,6 +13,7 @@
 
 #include "system/app_core.h"
 #include "system/includes.h"
+#include "system/spinlock.h"
 #include "event/net_event.h"
 #include "btstack/btstack_task.h"
 #include "btstack/bluetooth.h"
@@ -105,6 +106,11 @@ static u8 adv_ctrl_en;
 static u8 s_prov_adv_wanted = 1;
 static u8 complete = 0;
 static OS_MUTEX mutex;
+/* mutex 串行化 ATT 绑定、发送和断连。短锁只保护跨任务快照。 */
+static DEFINE_SPINLOCK(s_ble_state_lock);
+static uint32_t s_session_seq;
+static uint32_t s_active_session_gen;
+static d_ble_send_stats_t s_send_stats;
 
 static void (*app_recieve_callback)(void *priv, void *buf, u16 len) = NULL;
 static void (*app_ble_state_callback)(void *priv, ble_state_e state) = NULL;
@@ -116,9 +122,8 @@ static u8  json_recv_buf[D_BLE_JSON_BUF_SIZE];
 static u16 json_recv_offset = 0;
 
 // 前置声明
-static int app_send_user_data_check(u16 len);
 static int app_send_user_data_do(void *priv, u8 *data, u16 len);
-static int app_send_user_data(u16 handle, const u8 *data, u16 len, u8 handle_type);
+static int app_send_user_data(uint32_t session_gen, const u8 *data, u16 len);
 extern u8 is_in_config_network_state(void);
 extern const char *bt_get_local_name();
 
@@ -127,8 +132,6 @@ extern const char *bt_get_local_name();
 //*********************************************************************************//
 static const char rsp_connecting[]   = "{\"status\":1,\"msg\":\"connecting\"}";
 static const char rsp_failed[]       = "{\"status\":2,\"msg\":\"failed\"}";
-static const char rsp_no_ssid[]      = "{\"status\":3,\"msg\":\"ssid_not_found\"}";
-static const char rsp_wrong_pwd[]    = "{\"status\":4,\"msg\":\"wrong_pwd\"}";
 
 // 动态响应缓冲区（成功时需包含 MAC/UUID）
 static char rsp_buf[192];
@@ -298,23 +301,66 @@ static void can_send_now_wakeup(void)
 //*********************************************************************************//
 //                              发送 JSON 响应工具函数                             //
 //*********************************************************************************//
-/**
- * @brief 将零结尾 JSON 经加密扩展后尝试发送到 AE82。
- * @param[in] json_str 调用期间稳定的零结尾JSON；空指针或超出192字节的输入拒绝发送。
- * @note 不返回加密或 ATT 发送结果；本函数不代表对端已收到。
- */
+/** @brief 读取当前连接代次，不等待 ATT 发送。 */
+uint32_t d_ble_net_cfg_get_session_gen(void)
+{
+    spin_lock(&s_ble_state_lock);
+    const uint32_t session_gen = s_active_session_gen;
+    spin_unlock(&s_ble_state_lock);
+    return session_gen;
+}
+
+/** @brief 复制统计快照，不跨发送持有自旋锁。 */
+void d_ble_net_cfg_get_send_stats(d_ble_send_stats_t *out)
+{
+    if (!out) return;
+    spin_lock(&s_ble_state_lock);
+    *out = s_send_stats;
+    spin_unlock(&s_ble_state_lock);
+}
+
+/** @brief 即时应答在加密前固定目标会话。 */
 void d_ble_send_json_response(const char *json_str)
+{
+    d_ble_send_session_response(d_ble_net_cfg_get_session_gen(), json_str);
+}
+
+/** @brief 按指定会话发送 AE82 应答。 */
+void d_ble_send_session_response(uint32_t session_gen, const char *json_str)
 {
     u16 len = 0;
     u8 enc_buf[192];
     u16 enc_len = sizeof(enc_buf);
 
-    if (json_str == NULL) return;
-    while (len < sizeof(enc_buf) && json_str[len] != '\0') len++;
-    if (json_str[len] != '\0') return;
+    while (json_str && len < sizeof(enc_buf) && json_str[len] != '\0') len++;
+    if (!json_str || json_str[len] != '\0') {
+        spin_lock(&s_ble_state_lock);
+        s_send_stats.invalid_input++;
+        spin_unlock(&s_ble_state_lock);
+        return;
+    }
     if (d_ble_encrypt((const u8 *)json_str, len, enc_buf, &enc_len) != 0 ||
-        enc_len > sizeof(enc_buf)) return;
-    app_send_user_data(ATT_CHARACTERISTIC_ae82_01_VALUE_HANDLE, enc_buf, enc_len, ATT_OP_AUTO_READ_CCC);
+        enc_len > sizeof(enc_buf) || (len && !enc_len)) {
+        spin_lock(&s_ble_state_lock);
+        s_send_stats.encrypt_fail++;
+        spin_unlock(&s_ble_state_lock);
+        return;
+    }
+
+    spin_lock(&s_ble_state_lock);
+    s_send_stats.attempted++;
+    spin_unlock(&s_ble_state_lock);
+    const int result = app_send_user_data(session_gen, enc_buf, enc_len);
+    spin_lock(&s_ble_state_lock);
+    switch (result) {
+    case APP_BLE_NO_ERROR:        s_send_stats.accepted++; break;
+    case APP_BLE_OPERATION_ERROR: s_send_stats.no_conn++; break;
+    case APP_BLE_NO_WRITE_CCC:    s_send_stats.no_ccc++; break;
+    case APP_BLE_BUFF_FULL:       s_send_stats.buff_full++; break;
+    default:                      s_send_stats.send_err++; break;
+    }
+    spin_unlock(&s_ble_state_lock);
+    if (result != APP_BLE_NO_ERROR) log_info("[D_BLE] AE82 rejected rc=%d\n", result);
 }
 
 //*********************************************************************************//
@@ -326,11 +372,18 @@ static const char *const phy_result[] = {
 
 /**
  * @brief 为新连接绑定 ATT 缓冲并进入已连接状态。
- * @param[in] con_handle SDK 新连接句柄。
+ * @param[in] handle SDK 新连接句柄。
  */
-static void server_profile_start(u16 con_handle)
+static void server_profile_start(u16 handle)
 {
+    os_mutex_pend(&mutex, 0);
+    con_handle = handle;
     ble_user_cmd_prepare(BLE_CMD_ATT_SEND_INIT, 4, con_handle, att_ram_buffer, ATT_RAM_BUFSIZE, D_ATT_LOCAL_PAYLOAD_SIZE);
+    if (++s_session_seq == 0U) ++s_session_seq;
+    spin_lock(&s_ble_state_lock);
+    s_active_session_gen = s_session_seq;
+    spin_unlock(&s_ble_state_lock);
+    os_mutex_post(&mutex);
     set_ble_work_state(BLE_ST_CONNECT);
 }
 
@@ -347,6 +400,7 @@ static void cbk_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *p
     int mtu;
     u32 tmp;
     u8 status;
+    u16 handle;
 
     switch (packet_type) {
     case HCI_EVENT_PACKET:
@@ -367,12 +421,12 @@ static void cbk_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *p
                     set_ble_work_state(BLE_ST_DISCONN);
                     break;
                 }
-                con_handle = hci_subevent_le_enhanced_connection_complete_get_connection_handle(packet);
-                log_info("HCI_SUBEVENT_LE_ENHANCED_CONNECTION_COMPLETE : %0x\n", con_handle);
+                handle = hci_subevent_le_enhanced_connection_complete_get_connection_handle(packet);
+                log_info("HCI_SUBEVENT_LE_ENHANCED_CONNECTION_COMPLETE : %0x\n", handle);
                 log_info("conn_interval = %d\n", hci_subevent_le_enhanced_connection_complete_get_conn_interval(packet));
                 log_info("conn_latency = %d\n", hci_subevent_le_enhanced_connection_complete_get_conn_latency(packet));
                 log_info("conn_timeout = %d\n", hci_subevent_le_enhanced_connection_complete_get_supervision_timeout(packet));
-                server_profile_start(con_handle);
+                server_profile_start(handle);
                 break;
 
             case HCI_SUBEVENT_LE_CONNECTION_COMPLETE:
@@ -382,10 +436,10 @@ static void cbk_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *p
                     set_ble_work_state(BLE_ST_DISCONN);
                     break;
                 }
-                con_handle = hci_subevent_le_connection_complete_get_connection_handle(packet);
-                log_info("HCI_SUBEVENT_LE_CONNECTION_COMPLETE: %0x\n", con_handle);
+                handle = hci_subevent_le_connection_complete_get_connection_handle(packet);
+                log_info("HCI_SUBEVENT_LE_CONNECTION_COMPLETE: %0x\n", handle);
                 connection_update_complete_success(packet + 8);
-                server_profile_start(con_handle);
+                server_profile_start(handle);
                 break;
 
             case HCI_SUBEVENT_LE_CONNECTION_UPDATE_COMPLETE:
@@ -406,26 +460,31 @@ static void cbk_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *p
 
         case HCI_EVENT_DISCONNECTION_COMPLETE:
             log_info("HCI_EVENT_DISCONNECTION_COMPLETE: %0x\n", packet[5]);
+            os_mutex_pend(&mutex, 0);
+            spin_lock(&s_ble_state_lock);
+            s_active_session_gen = 0U;
+            spin_unlock(&s_ble_state_lock);
             con_handle = 0;
             json_recv_offset = 0;
             memset(json_recv_buf, 0, sizeof(json_recv_buf));
             ble_user_cmd_prepare(BLE_CMD_ATT_SEND_INIT, 4, con_handle, 0, 0, 0);
+            os_mutex_post(&mutex);
             set_ble_work_state(BLE_ST_DISCONN);
             /*
              * 仅在 WiFi 未就绪或显式重配要求广播时重开。
              * WiFi 已在线时保持广播关闭，避免手机 BLE 断开
              * 导致设备在已联网状态仍持续可被发现。
              */
+            os_mutex_pend(&mutex, 0);
 #if !CONFIG_POWER_ON_ENABLE_BLE
             if (is_in_config_network_state() && s_prov_adv_wanted) {
 #else
             if (s_prov_adv_wanted) {
 #endif
-                os_mutex_pend(&mutex, 0);
                 bt_ble_adv_enable(1);
                 complete = 0;
-                os_mutex_post(&mutex);
             }
+            os_mutex_post(&mutex);
             connection_update_cnt = 0;
             break;
 
@@ -517,9 +576,11 @@ static uint16_t att_read_callback(hci_con_handle_t connection_handle, uint16_t a
  * @brief 在 WiFi 副作用前解码完整命令，再按受理结果响应。
  * @param[in] json_str 完整零结尾 JSON 对象。
  * @param[in] json_len 不含末尾零的字节数。
+ * @note 仅在配网请求受理成功且会话仍匹配时置位 complete，连接结果异步返回。
  */
 static void d_ble_process_json_cmd(const char *json_str, u16 json_len)
 {
+    const uint32_t session_gen = d_ble_net_cfg_get_session_gen();
     d_ble_json_command_t command;
     if (d_ble_json_decode(json_str, json_len, &command) != 0) {
         log_info("[D_BLE] invalid JSON command\n");
@@ -527,10 +588,11 @@ static void d_ble_process_json_cmd(const char *json_str, u16 json_len)
         return;
     }
     if (command.kind == D_BLE_JSON_WIFI) {
-        if (ble_service_on_wifi_cfg(command.ssid, command.password) == 0) {
-            d_ble_send_json_response(rsp_connecting);
+        const int rc = ble_service_on_wifi_cfg(command.ssid, command.password, session_gen);
+        d_ble_send_session_response(session_gen, rc == 0 ? rsp_connecting : rsp_failed);
+        if (rc == 0 && session_gen == d_ble_net_cfg_get_session_gen()) {
             complete = 1;
-        } else d_ble_send_json_response(rsp_failed);
+        }
         return;
     }
     if (command.kind == D_BLE_JSON_STATUS || command.kind == D_BLE_JSON_MAC) {
@@ -556,17 +618,16 @@ static void d_ble_process_json_cmd(const char *json_str, u16 json_len)
 //*********************************************************************************//
 /**
  * @brief 接收通知订阅或 AE81 分片，完成有界解密、分帧与命令派发。
- * @param[in] connection_handle SDK 连接句柄，本实现不使用。
  * @param[in] att_handle 写入属性句柄。
- * @param[in] transaction_mode SDK 事务模式，本实现不使用。
- * @param[in] offset SDK 写偏移，本实现不使用。
  * @param[in] buffer SDK 写入内容，借用至回调返回。
  * @param[in] buffer_size 输入字节数。
+ * @param[out] out_frame 本次分帧结果，未分帧时为 -1。
  * @return 当前实现固定返回 0，命令失败通过 JSON 响应表达。
  */
-static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_handle, uint16_t transaction_mode, uint16_t offset, uint8_t *buffer, uint16_t buffer_size)
+static int att_write_callback(uint16_t att_handle, uint8_t *buffer, uint16_t buffer_size, int *out_frame)
 {
     u16 handle = att_handle;
+    int frame = -1;
     log_info("write_callback, handle= 0x%04x,size = %d\n", handle, buffer_size);
 
     switch (handle) {
@@ -575,6 +636,9 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
         break;
 
     case ATT_CHARACTERISTIC_ae82_01_CLIENT_CONFIGURATION_HANDLE:
+        if (buffer == NULL || buffer_size < 1U) {
+            break;
+        }
         att_set_ccc_config(handle, buffer[0]);
         set_ble_work_state(buffer[0] ? BLE_ST_NOTIFY_IDICATE : BLE_ST_CONNECT);
         check_connetion_updata_deal();
@@ -591,7 +655,6 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
             // 解密（默认透传）
             u8 dec_buf[D_BLE_JSON_BUF_SIZE];
             u16 dec_len = sizeof(dec_buf);
-            int frame;
             if (buffer == NULL || buffer_size == 0U || buffer_size > sizeof(dec_buf) ||
                 d_ble_decrypt(buffer, buffer_size, dec_buf, &dec_len) != 0 ||
                 dec_len == 0U || dec_len > sizeof(dec_buf)) {
@@ -599,8 +662,6 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
                 d_ble_send_json_response(rsp_failed);
                 break;
             }
-            printf("\n[D_BLE] ae81_rx(%d):", buffer_size);
-            printf_buf(buffer, buffer_size);
 
             // 拼接到接收缓冲区（支持分包）
             if (dec_len < sizeof(json_recv_buf) - json_recv_offset) {
@@ -631,7 +692,41 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
         break;
     }
 
+    *out_frame = frame;
     return 0;
+}
+
+/**
+ * @brief 串行化 AE81 即时应答与后台配网终态，其余属性沿用原写入路径。
+ * @param[in] connection_handle 连接句柄。
+ * @param[in] att_handle 属性句柄。
+ * @param[in] transaction_mode ATT 事务模式。
+ * @param[in] offset 属性偏移。
+ * @param[in] buffer 借用的写入字节。
+ * @param[in] buffer_size 有效字节数。
+ * @return 返回属性处理结果，通道忙时由占用者在当前消息后回复通用失败。
+ * @note 仅保留应答占用，不跨命令解析或发送持有自旋锁。
+ */
+static int ble_att_write(hci_con_handle_t connection_handle, uint16_t att_handle,
+                         uint16_t transaction_mode, uint16_t offset,
+                         uint8_t *buffer, uint16_t buffer_size)
+{
+    (void)connection_handle;
+    (void)transaction_mode;
+    (void)offset;
+    int frame = -1;
+    if (att_handle != ATT_CHARACTERISTIC_ae81_01_VALUE_HANDLE) {
+        return att_write_callback(att_handle, buffer, buffer_size, &frame);
+    }
+
+    int result = 0;
+    if (!ble_service_wifi_write_begin()) {
+        json_recv_offset = 0U;
+    } else {
+        result = att_write_callback(att_handle, buffer, buffer_size, &frame);
+        ble_service_wifi_write_end();
+    }
+    return result;
 }
 
 //*********************************************************************************//
@@ -639,38 +734,36 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
 //*********************************************************************************//
 /**
  * @brief 检查连接与 CCC，在互斥区向 ATT 提交通知数据。
- * @param[in] handle 通知属性句柄。
+ * @param[in] session_gen AE82 应答所属会话代次。
  * @param[in] data 本次提交的数据。
  * @param[in] len 待发字节数。
- * @param[in] handle_type SDK ATT 发送操作类型。
  * @return 返回 APP_BLE_* 或 SDK 提交错误；成功仅表示底层命令受理。
  */
-static int app_send_user_data(u16 handle, const u8 *data, u16 len, u8 handle_type)
+static int app_send_user_data(uint32_t session_gen, const u8 *data, u16 len)
 {
-    u32 ret = APP_BLE_NO_ERROR;
+    const u16 handle = ATT_CHARACTERISTIC_ae82_01_VALUE_HANDLE;
 
-    if (!con_handle) {
+    if (!session_gen) return APP_BLE_OPERATION_ERROR;
+    if (os_mutex_accept(&mutex) != 0) return BLE_CMD_RET_BUSY;
+    if (!con_handle || session_gen != s_active_session_gen) {
+        os_mutex_post(&mutex);
         return APP_BLE_OPERATION_ERROR;
     }
 
-    os_mutex_pend(&mutex, 0);
-
     if (!att_get_ccc_config(handle + 1)) {
-        log_info("fail,no write ccc!!!,%04x\n", handle + 1);
         os_mutex_post(&mutex);
         return APP_BLE_NO_WRITE_CCC;
     }
 
-    ret = ble_user_cmd_prepare(BLE_CMD_ATT_SEND_DATA, 4, handle, data, len, handle_type);
+    int ret = ble_user_cmd_prepare(BLE_CMD_ATT_SEND_DATA, 4, handle, data, len, ATT_OP_AUTO_READ_CCC);
     if (ret == BLE_BUFFER_FULL) {
         ret = APP_BLE_BUFF_FULL;
+    } else if (ret == BLE_CMD_CCC_FAIL) {
+        ret = APP_BLE_NO_WRITE_CCC;
     }
 
     os_mutex_post(&mutex);
 
-    if (ret) {
-        log_info("app_send_fail:%d !!!!!!\n", ret);
-    }
     return ret;
 }
 
@@ -808,7 +901,7 @@ void ble_profile_init(void)
 #endif
 
     printf("[D_BLE] step3: att_server_init\n");
-    att_server_init(profile_data, att_read_callback, att_write_callback);
+    att_server_init(profile_data, att_read_callback, ble_att_write);
 
     printf("[D_BLE] step4: att_server_register\n");
     att_server_register_packet_handler(cbk_packet_handler);
@@ -917,21 +1010,7 @@ static int get_buffer_vaild_len(void *priv)
  */
 static int app_send_user_data_do(void *priv, u8 *data, u16 len)
 {
-    return app_send_user_data(ATT_CHARACTERISTIC_ae82_01_VALUE_HANDLE, data, len, ATT_OP_AUTO_READ_CCC);
-}
-
-/**
- * @brief 检查 ATT 剩余发送容量是否可容纳本次负载。
- * @param[in] len 需要的字节数。
- * @return 容量足够返回 1，否则返回 0。
- */
-static int app_send_user_data_check(u16 len)
-{
-    u32 buf_space = get_buffer_vaild_len(0);
-    if (len <= buf_space) {
-        return 1;
-    }
-    return 0;
+    return app_send_user_data(d_ble_net_cfg_get_session_gen(), data, len);
 }
 
 /**
@@ -986,17 +1065,25 @@ void bt_ble_adv_enable(u8 enable)
  */
 void d_ble_net_cfg_set_adv(uint8_t enable)
 {
-    s_prov_adv_wanted = enable ? 1 : 0;
-    /*
-     * 手机仍有 GATT 连接时无法立即开启广播。
-     * 先请求断连，wanted=1 时由 DISCONNECTION_COMPLETE 续开广播。
-     */
-    if (enable && con_handle) {
-        log_info("adv deferred until BLE disconnect (wanted=1)\n");
-        ble_disconnect(NULL);
+    d_ble_net_cfg_set_wifi_adv(enable, d_ble_net_cfg_get_session_gen());
+}
+
+/** @brief 广播意图跟随 WiFi，断连只作用于提交配网的会话。 */
+void d_ble_net_cfg_set_wifi_adv(uint8_t enable, uint32_t session_gen)
+{
+    if (!os_mutex_valid(&mutex)) {
+        /* WiFi 事件可能早于蓝牙初始化，启动时再应用。 */
+        s_prov_adv_wanted = enable ? 1 : 0;
         return;
     }
-    bt_ble_adv_enable((u8)enable);
+    os_mutex_pend(&mutex, 0);
+    s_prov_adv_wanted = enable ? 1 : 0;
+    if (enable && con_handle) {
+        if (session_gen && session_gen == s_active_session_gen) ble_disconnect(NULL);
+    } else {
+        bt_ble_adv_enable(enable);
+    }
+    os_mutex_post(&mutex);
 }
 
 /**
@@ -1099,7 +1186,7 @@ void ble_app_disconnect(void)
 /**
  * @brief 格式化并尝试发送含 MAC、可选 UUID 与批次的成功响应；完整合同见 d_ble_net_cfg.h。
  */
-int ble_connected_net_notify(void)
+int ble_connected_net_notify(uint32_t session_gen)
 {
     int len = 0;
     int added;
@@ -1130,8 +1217,7 @@ int ble_connected_net_notify(void)
     added = snprintf(rsp_buf + len, sizeof(rsp_buf) - len, ",\"msg\":\"connected\"}");
     if (added < 0 || (size_t)added >= sizeof(rsp_buf) - (size_t)len) return -1;
 
-    log_info("[D_BLE] net_notify: %s\n", rsp_buf);
-    d_ble_send_json_response(rsp_buf);
+    d_ble_send_session_response(session_gen, rsp_buf);
     return 0;
 }
 
@@ -1144,17 +1230,10 @@ void ble_cfg_net_result_notify(int event)
         return;
     }
 
-    if (event == NET_CONNECT_TIMEOUT_NOT_FOUND_SSID) {
-        d_ble_send_json_response(rsp_no_ssid);
-    } else if (event == NET_CONNECT_ASSOCIAT_FAIL) {
-        d_ble_send_json_response(rsp_wrong_pwd);
-    } else if (event == NET_EVENT_CONNECTED) {
-        ble_connected_net_notify();
-        complete = 0;
-#if !CONFIG_POWER_ON_ENABLE_BLE
-        // 配网成功后延时关闭 BLE（暂不关闭，保持BLE常开）
-        // sys_timeout_add(0, (void (*)(void *))ble_module_enable, 100);
-#endif
+    if (event == NET_CONNECT_TIMEOUT_NOT_FOUND_SSID ||
+        event == NET_CONNECT_ASSOCIAT_FAIL || event == NET_EVENT_CONNECTED) {
+        /* 兼容入口也只触发查询，不能凭旧事件绕过请求身份与去重。 */
+        ble_service_wifi_result_poll(0U);
     }
 }
 

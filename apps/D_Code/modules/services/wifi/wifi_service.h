@@ -1,7 +1,8 @@
 /**
  * @file    wifi_service.h
  * @brief   WiFi 请求、凭据、连接状态与有界扫描服务接口。
- * @note    通过事件总线通信，不直接调用 BLE 模块
+ * @note WiFi 状态通过事件总线分发。启用 BLE 时，遗忘网络通过 ble_service_enter_reconfig_mode()
+ *       请求重配，配网提交失败直接通知 BLE 桥复核结果。
  */
 
 #ifndef WIFI_SERVICE_H
@@ -145,7 +146,8 @@ d_err_t wifi_service_init(void);
 
 /**
  * @brief 停止受理并解除本服务事件订阅，保留工作任务与同步对象。
- * @note 排队请求以 NOT_READY 完成；执行中请求保留占用直到真实返回。
+ * @note 前台排队请求写回 D_ERR_NOT_READY 完成快照。BLE 排队请求静默取消并清除凭据，
+ *       不生成前台完成记录。两类执行中请求均保留占用及载荷直到执行器返回。
  */
 void wifi_service_deinit(void);
 
@@ -161,8 +163,8 @@ d_err_t wifi_service_configuration_hold_begin(void);
 void wifi_service_configuration_hold_end(void);
 /**
  * @brief 读取用于前端快速拒绝的配置屏障视图。
- * @return 正在持有返回非零，否则为 0。
- * @note 仅供提示；每个修改入口仍会原子复核，不能据此跳过准入。
+ * @return 已冻结或状态锁忙返回非零，否则为 0。
+ * @note 工作任务发布前返回 0，不访问临时句柄。非阻塞尝试取锁，返回 0 仍需由修改入口复核准入。
  */
 uint8_t wifi_service_configuration_is_held(void);
 
@@ -175,13 +177,35 @@ uint8_t wifi_service_configuration_is_held(void);
 void wifi_service_sta_connect(const char *ssid, const char *pwd);
 
 /**
- * @brief 提交可替换旧尝试的选网意图，复用先断后连流程。
- * @param[in] ssid 非空、非空串目标 SSID。
- * @param[in] pwd 可空密码。
- * @return 受理连接返回 D_OK；参数、无线未就绪、屏障或执行占用失败返回相应错误。
- * @note 同步完成的是命令提交阶段，不是 DHCP；成功 DHCP 后才保存应用凭据。旧关联的退出由真实事件确认。
+ * @brief 为 BLE 配网非阻塞提交可替换旧尝试的选网请求。
+ * @param[in] ssid 非空目标，最多 32 字节，必须以零结尾。
+ * @param[in] pwd 最多 64 字节的零结尾密码，NULL 按空串处理。
+ * @return D_OK 仅表示已入队；参数无效返回 D_ERR_INVALID_ARG，服务或无线未就绪返回
+ *         D_ERR_NOT_READY，锁忙、配置冻结或已有操作占用返回 D_ERR_BUSY。
+ * @note 任务上下文调用。无效输入不改连接状态或监督计时。独立静态槽复制凭据并分配非零
+ *       BLE 请求编号，不推进前台编号或覆盖完成快照。与前台共用操作门，入队不等待锁、不写 SDK
+ *       或 VM。入队后由工作任务或取消排队的关闭路径归还操作门。工作任务执行先断后连，
+ *       认领目标时绑定尝试编号，DHCP 成功后才保存凭据。结果见 wifi_service_get_ble_result()。
  */
 d_err_t wifi_service_connect_ui(const char *ssid, const char *pwd);
+
+/** BLE 配网结果只含值，排队时旧链路仍可能在线，不能单凭 state 通知手机。 */
+typedef struct {
+    uint32_t request_id;          /**< 最近受理的 BLE 请求编号，零表示无请求。 */
+    uint32_t attempt_id;          /**< 该请求认领的尝试编号，零表示尚未认领。 */
+    uint32_t completed_attempt;   /**< DHCP 成功、SDK 失败或看门狗超时确认的尝试，零表示无匹配终态。 */
+    wifi_service_conn_state_t state; /**< 同一锁内读取的当前链路状态。 */
+    wifi_service_conn_error_t error; /**< 与当前链路状态对应的错误。 */
+    uint8_t is_submit_failed;     /**< 后台提交失败，不具有密码错误语义。 */
+} wifi_service_ble_result_t;
+
+/**
+ * @brief 读取当前 BLE 请求身份及链路结果。
+ * @param[out] result 非空时接收无凭据快照，空指针忽略。
+ * @note 任务上下文，可能等待短状态锁。新受理立即替代旧身份。仅非零尝试与完成编号相等时
+ *       可按当前状态确认链路结果。提交失败只按请求编号确认。编号按 uint32_t 回绕并跳过零。
+ */
+void wifi_service_get_ble_result(wifi_service_ble_result_t *result);
 
 /**
  * @brief 读取保存凭据并提交重连，不替换进行中的关联。

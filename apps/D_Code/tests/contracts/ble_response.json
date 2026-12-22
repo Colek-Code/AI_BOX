@@ -52,7 +52,7 @@
       {
         "id": "BLE-O-SEND",
         "guard": "all bounds hold",
-        "result": "one ATT attempt; no peer acknowledgement claim"
+        "result": "one classified attempt, accepted only on APP_BLE_NO_ERROR; no peer acknowledgement claim"
       }
     ],
     "negative_controls": [
@@ -74,9 +74,63 @@
         "before": "if (added < 0 || (size_t)added >= sizeof(rsp_buf) - (size_t)len) return -1;",
         "after": "if (added < 0) return -1;",
         "count": 3
+      },
+      {
+        "id": "accept-without-submit",
+        "function": "send",
+        "before": "s_send_stats.attempted++;",
+        "after": "s_send_stats.accepted++;"
+      },
+      {
+        "id": "misclassify-accepted",
+        "function": "send",
+        "before": "s_send_stats.accepted++;",
+        "after": "s_send_stats.send_err++;"
+      },
+      {
+        "id": "misclassify-no_conn",
+        "function": "send",
+        "before": "s_send_stats.no_conn++;",
+        "after": "s_send_stats.send_err++;"
+      },
+      {
+        "id": "misclassify-no_ccc",
+        "function": "send",
+        "before": "s_send_stats.no_ccc++;",
+        "after": "s_send_stats.no_conn++;"
+      },
+      {
+        "id": "misclassify-buff_full",
+        "function": "send",
+        "before": "s_send_stats.buff_full++;",
+        "after": "s_send_stats.send_err++;"
+      },
+      {
+        "id": "misclassify-send_err",
+        "function": "send",
+        "before": "s_send_stats.send_err++;",
+        "after": "s_send_stats.accepted++;"
+      },
+      {
+        "id": "misclassify-invalid_input",
+        "function": "send",
+        "before": "s_send_stats.invalid_input++;",
+        "after": "s_send_stats.encrypt_fail++;"
+      },
+      {
+        "id": "misclassify-encrypt_fail",
+        "function": "send",
+        "before": "s_send_stats.encrypt_fail++;",
+        "after": "s_send_stats.invalid_input++;"
+      },
+      {
+        "id": "reuse-handle-after-encrypt",
+        "function": "send",
+        "before": "!con_handle || session_gen != s_active_session_gen",
+        "after": "!con_handle"
       }
     ],
-    "boundary": "Executes production weak encryption, JSON send and connected-notify builder. Radio queue and network state are substituted; no change to BLE acceptance or VM24/25 policy.",
+    "boundary": "执行生产加密、成功响应格式化、代次与 CCC 检查、发送分类及快照。替换互斥原语、CCC 存储与 SDK 命令，不证明无线送达。",
     "formatter_fail_calls": [
       1,
       2,

@@ -1,9 +1,9 @@
 {
   "abi": 1,
   "target": "AC79NN-1.2.14/pi32v2-r3",
-  "sha256": "58799c937de2bd5b3d829cc4ce86104edac2ea87c2fa11255e0e37f96aed35ee",
+  "sha256": "8a1e4e799e26998ad77c17ac654af13a8c2a920f861d80deed4c308c3c02e451",
   "sdk_version": "1.3.1",
   "sdk_manifest_sha256": "9328523f2e159100a3b0e2ccebaf8e4d13e9f6c24a6c93821daa54a0f890daaa",
   "compiler_sha256": "d4bc97cf421c1ccc373dd8924ce88720ff7457b3f1478d15df4aeda6ae923bce",
-  "public_header_sha256": "07ba75f1125a859f6fd123b583e1ce3b549ea5ccac6aae742cd57823c08813ac"
+  "public_header_sha256": "d4ab8717ddc02ff11979e70117e06dc8b22023b2279f367d3376b8939edcd9c7"
 }

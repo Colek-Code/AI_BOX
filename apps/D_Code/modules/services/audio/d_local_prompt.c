@@ -4,9 +4,7 @@
 #include "d_local_prompt.h"
 #include "d_local_prompt_decoder.h"
 #include "d_device_volume.h"
-#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
 #include "framework/d_log.h"
-#endif
 #include "system/includes.h"
 #include "os/os_api.h"
 #include "system/spinlock.h"
@@ -19,6 +17,8 @@ static DEFINE_SPINLOCK(s_prompt_lock);
 #define D_LOCAL_PROMPT_STOP_MS 1500U
 #define D_LOCAL_PROMPT_ALARM_MS 300000U
 #define D_LOCAL_PROMPT_HANDOFF_MS 10000U
+/* 内部占用标识，不是公开来源，禁止用作 s_sources 下标。 */
+#define D_LOCAL_PROMPT_DAC_WARMUP ((uint8_t)D_LOCAL_PROMPT_SOURCE_COUNT)
 typedef struct {
     d_local_prompt_snapshot_t state;
     uint32_t created_ms;
@@ -44,6 +44,8 @@ typedef struct {
     uint8_t active_source;
     uint8_t decoder_owned;
     uint8_t decoder_started;
+    uint8_t dac_warmup_requested;
+    uint8_t dac_warmup_attempted;
 } d_local_prompt_context_t;
 static d_local_prompt_context_t s_prompt;
 static uint8_t (*s_foreground_probe)(void);
@@ -179,8 +181,10 @@ d_err_t d_local_prompt_wakeup_submit(uint32_t ticket, uint32_t created_ms, uint8
         return D_ERR_BUSY;
     }
     s_wakeup.ticket = ticket;
-    if (!volume) result = D_ERR_NOT_READY;
-    else if (!d_local_prompt_wakeup_allowed_locked() || s_prompt.decoder_owned) result = D_ERR_BUSY;
+    if (!d_local_prompt_wakeup_allowed_locked()) result = D_ERR_BUSY;
+    else if (s_prompt.decoder_owned && s_prompt.active_source != D_LOCAL_PROMPT_DAC_WARMUP)
+        result = D_ERR_BUSY;
+    else if (!volume || s_prompt.decoder_owned) result = D_ERR_NOT_READY;
     else if ((uint32_t)(timer_get_ms() - created_ms) >= D_LOCAL_PROMPT_WAKEUP_WINDOW_MS) result = D_ERR_TIMEOUT;
     uint32_t now_ms = timer_get_ms();
     s_wakeup.released_ms = result == D_OK ? 0U : now_ms;
@@ -311,7 +315,8 @@ static d_err_t d_local_prompt_start_permitted(uint32_t generation)
     else if (s_prompt.active_source == D_LOCAL_PROMPT_POMODORO) {
         if (s_prompt.state.foreground || s_prompt.playing_event != s_prompt.state.event_id) result = D_ERR_BUSY;
         else if ((uint32_t)(now - s_prompt.created_ms) >= D_LOCAL_PROMPT_WAIT_MS) result = D_ERR_TIMEOUT;
-    } else {
+    } else if (s_prompt.active_source == D_LOCAL_PROMPT_PREVIEW ||
+               s_prompt.active_source == D_LOCAL_PROMPT_ALARM) {
         d_local_prompt_request_t *request = &s_alert_owner.request;
         d_local_prompt_slot_t *slot = &s_sources[s_prompt.active_source];
         if (!s_alert_owner.token || !slot->wanted || slot->request.generation != request->generation ||
@@ -319,7 +324,7 @@ static d_err_t d_local_prompt_start_permitted(uint32_t generation)
         else if (s_alert_owner.error != D_OK) result = s_alert_owner.error;
         else if ((uint32_t)(now - request->created_ms) >=
             (request->source == D_LOCAL_PROMPT_ALARM ? D_LOCAL_PROMPT_HANDOFF_MS : 2000U)) result = D_ERR_TIMEOUT;
-    }
+    } else result = D_ERR_BUSY;
     spin_unlock(&s_prompt_lock);
     return result;
 }
@@ -451,7 +456,10 @@ static void d_local_prompt_process_stop(void)
     if (s_prompt.active_source == D_LOCAL_PROMPT_POMODORO) {
         if (result != D_OK) s_prompt.state.error = result;
         else if (d_local_prompt_decoder_result() != D_OK) s_prompt.state.error = d_local_prompt_decoder_result();
-    } else if (s_prompt.active_source != D_LOCAL_PROMPT_WAKEUP &&
+    } else if (s_prompt.active_source == D_LOCAL_PROMPT_DAC_WARMUP) {
+        if (result != D_OK && s_prompt.state.pending) s_prompt.state.error = result;
+    } else if ((s_prompt.active_source == D_LOCAL_PROMPT_PREVIEW ||
+                s_prompt.active_source == D_LOCAL_PROMPT_ALARM) &&
                (result != D_OK || d_local_prompt_decoder_result() != D_OK)) {
         s_alert_owner.error = result != D_OK ? result : d_local_prompt_decoder_result();
         if (d_local_prompt_alert_request_current_locked(s_prompt.active_source))
@@ -724,7 +732,93 @@ static void d_local_prompt_process_alert(void)
 }
 
 /**
- * @brief 在同一队列上下文处理解码事件、停止、音量及来源调度。
+ * @brief 检查预热请求与全部本地空闲条件，供读 VM 前和占用前复核。
+ * @return 请求仍有效且没有更高优先级工作时返回非零。
+ * @note 调用者持有 s_prompt_lock，外部前台探针另在锁外调用。
+ */
+static uint8_t d_local_prompt_can_warmup_locked(void)
+{
+#if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
+    if (s_wakeup.pending) return 0U;
+#endif
+    return s_prompt.dac_warmup_requested && !s_prompt.dac_warmup_attempted &&
+           s_prompt.state.ready && !s_prompt.state.quiescing &&
+           !s_prompt.decoder_owned && !s_prompt.stop_failed &&
+           !s_prompt.state.foreground && !s_prompt.state.pending && !s_alert_owner.token &&
+           !s_sources[D_LOCAL_PROMPT_ALARM].wanted && !s_sources[D_LOCAL_PROMPT_PREVIEW].wanted &&
+           s_prompt.volume_request == s_prompt.volume_completed;
+}
+
+/**
+ * @brief 空闲时仅为确实缺失校准记录的 DAC 执行一次静音 OPEN 和受检停止。
+ * @note 仅提示音任务调用。查 VM、解码和日志均在锁外，STOP 失败保留占用且不读回。
+ */
+static void d_local_prompt_process_dac_warmup(void)
+{
+    d_local_prompt_dac_trim_state_e trim_state;
+    d_local_prompt_dac_trim_state_e after_state;
+    uint32_t generation;
+    uint8_t idle;
+    uint8_t owned_after;
+    d_err_t prepare_rc;
+
+    spin_lock(&s_prompt_lock);
+    idle = d_local_prompt_can_warmup_locked();
+    spin_unlock(&s_prompt_lock);
+    if (!idle || d_local_prompt_foreground_busy()) return;
+
+    trim_state = d_local_prompt_decoder_dac_trim_state();
+    uint8_t busy = d_local_prompt_foreground_busy();
+    spin_lock(&s_prompt_lock);
+    if (!s_prompt.dac_warmup_requested || s_prompt.state.quiescing) {
+        spin_unlock(&s_prompt_lock);
+        return;
+    }
+    if (trim_state == D_LOCAL_PROMPT_DAC_TRIM_ABSENT && (busy || !d_local_prompt_can_warmup_locked())) {
+        spin_unlock(&s_prompt_lock);
+        return;
+    }
+    s_prompt.dac_warmup_requested = 0U;
+    s_prompt.dac_warmup_attempted = 1U;
+    if (trim_state != D_LOCAL_PROMPT_DAC_TRIM_ABSENT) {
+        spin_unlock(&s_prompt_lock);
+        if (trim_state != D_LOCAL_PROMPT_DAC_TRIM_PRESENT)
+            LOGW("PROMPT", "DAC trim warmup skipped: state=%d", (int)trim_state);
+        return;
+    }
+    if (++s_prompt.state.generation == 0U) ++s_prompt.state.generation;
+    generation = s_prompt.state.generation;
+    s_prompt.active_source = D_LOCAL_PROMPT_DAC_WARMUP;
+    s_prompt.decoder_owned = 1U;
+    s_prompt.decoder_started = 0U;
+    s_prompt.stop_requested = 0U;
+    s_prompt.stop_failed = 0U;
+    s_prompt.started_ms = (uint32_t)timer_get_ms();
+    spin_unlock(&s_prompt_lock);
+
+    prepare_rc = d_local_prompt_decoder_prepare_dac(generation);
+    spin_lock(&s_prompt_lock);
+    s_prompt.stop_requested = 1U;
+    spin_unlock(&s_prompt_lock);
+    d_local_prompt_process_stop();
+
+    spin_lock(&s_prompt_lock);
+    owned_after = s_prompt.decoder_owned;
+    spin_unlock(&s_prompt_lock);
+    if (owned_after) {
+        LOGW("PROMPT", "DAC trim warmup degraded: STOP failed, prepare=%d", (int)prepare_rc);
+        return;
+    }
+    after_state = d_local_prompt_decoder_dac_trim_state();
+    if (prepare_rc == D_OK && after_state == D_LOCAL_PROMPT_DAC_TRIM_PRESENT) {
+        LOGI("PROMPT", "DAC trim warmup confirmed");
+    } else {
+        LOGW("PROMPT", "DAC trim warmup degraded: prepare=%d state=%d", (int)prepare_rc, (int)after_state);
+    }
+}
+
+/**
+ * @brief 在同一队列上下文处理解码事件、停止、音量及来源调度，最后检查预热。
  * @param[in] context 任务兼容参数，本实现不使用。
  */
 static void d_local_prompt_worker(void *context)
@@ -741,6 +835,7 @@ static void d_local_prompt_worker(void *context)
         d_local_prompt_process_volume();
         d_local_prompt_process_alert();
         d_local_prompt_process_start();
+        d_local_prompt_process_dac_warmup();
     }
 }
 
@@ -811,6 +906,24 @@ d_err_t d_local_prompt_init(void)
     return result;
 }
 
+/** @brief 合并重复的预热请求，解锁后唤醒提示音任务。 */
+d_err_t d_local_prompt_warmup_dac(void)
+{
+    spin_lock(&s_prompt_lock);
+    if (!s_prompt.state.ready || s_prompt.state.quiescing) {
+        spin_unlock(&s_prompt_lock);
+        return D_ERR_NOT_READY;
+    }
+    if (s_prompt.dac_warmup_attempted || s_prompt.dac_warmup_requested) {
+        spin_unlock(&s_prompt_lock);
+        return D_OK;
+    }
+    s_prompt.dac_warmup_requested = 1U;
+    spin_unlock(&s_prompt_lock);
+    d_local_prompt_wake();
+    return D_OK;
+}
+
 /**
  * @brief 复制番茄钟提示音的当前状态。；完整合同见 d_local_prompt.h。
  */
@@ -843,7 +956,9 @@ static d_err_t d_local_prompt_request_pomodoro(uint32_t event_id, uint32_t creat
         s_prompt.state.event_id = event_id;
         s_prompt.created_ms = created_ms;
         s_prompt.state.pending = 1U;
-        if (s_prompt.active_source == D_LOCAL_PROMPT_POMODORO) {
+        if (s_prompt.active_source == D_LOCAL_PROMPT_POMODORO ||
+            s_prompt.active_source == D_LOCAL_PROMPT_DAC_WARMUP) {
+            /* 仅新事件授权一次 STOP 重试，失败时仍由原所有者占用解码器。 */
             s_prompt.stop_requested = s_prompt.decoder_owned;
             s_prompt.stop_failed = 0U;
         }
@@ -898,7 +1013,8 @@ void d_local_prompt_foreground_set(uint32_t owner_bit, uint8_t held)
     if (s_foreground_holds != 1U) d_local_prompt_wakeup_revoke_locked();
 #endif
     if (held && s_prompt.active_source != D_LOCAL_PROMPT_ALARM &&
-        s_prompt.active_source != D_LOCAL_PROMPT_WAKEUP) {
+        s_prompt.active_source != D_LOCAL_PROMPT_WAKEUP &&
+        s_prompt.active_source != D_LOCAL_PROMPT_DAC_WARMUP) {
         s_prompt.stop_requested = 1U;
         s_prompt.stop_failed = 0U;
     }
@@ -1004,6 +1120,7 @@ void d_local_prompt_quiesce_begin(void)
 {
     spin_lock(&s_prompt_lock);
     s_prompt.state.quiescing = 1U;
+    s_prompt.dac_warmup_requested = 0U;
 #if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
     d_local_prompt_wakeup_revoke_locked();
 #endif

@@ -86,6 +86,17 @@ typedef struct {
  */
 d_err_t d_local_prompt_init(void);
 
+/**
+ * @brief 非阻塞提交一次低优先级 DAC 校准预热请求。
+ * @retval D_OK 请求已记录、已在等待或本次启动已处理，不代表校准成功。
+ * @retval D_ERR_NOT_READY 提示音服务未就绪或正在静默。
+ * @note 调用方不等待 VM 或解码操作。提示音任务空闲时才检查记录，仅确认缺失后
+ *       执行 OPEN 和受检 STOP，不播放、不占用唤醒票据。静默会取消待处理请求。
+ *       处理后不自动重试，STOP 失败保留占用，可通过 d_local_prompt_wait_stopped()
+ *       观察停止错误。校准记录由 SDK 管理。
+ */
+d_err_t d_local_prompt_warmup_dac(void);
+
 #if D_LOCAL_PROMPT_ENABLE && D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
 /** 唤醒会话受理至提交 START 的最长等待时间，不含同步启动或物理出声延时。 */
 #define D_LOCAL_PROMPT_WAKEUP_WINDOW_MS 500U
@@ -94,7 +105,12 @@ d_err_t d_local_prompt_init(void);
  * @param[in] ticket 独立于连接代次的非零递增票据。
  * @param[in] created_ms 原启动受理时刻。
  * @param[in] valid 生命周期内有效的非阻塞资格查询，仅在提示音锁外调用。
- * @return D_OK 表示排队成功；静音、失效或资源冲突直接跳过并返回原因。
+ * @retval D_OK 已排队。
+ * @retval D_ERR_BUSY 资格、前台或票据冲突、STOP 失败或其他解码器占用，优先于静音和预热判断。
+ * @retval D_ERR_NOT_READY 无上述冲突时，静音、音量未确认或正常 DAC 预热只跳过短音，保留票据和释放时刻。
+ * @retval D_ERR_TIMEOUT 已超过短音启动窗口。
+ * @retval D_ERR_INVALID_ARG 票据为零或未提供资格查询。
+ * @note 短音跳过后仍须通过 d_local_prompt_wait_stopped() 确认解码器释放再交接录音。
  */
 d_err_t d_local_prompt_wakeup_submit(uint32_t ticket, uint32_t created_ms, uint8_t (*valid)(uint32_t));
 /**

@@ -31,6 +31,7 @@ static full_intent_t s_intent;
 static full_cert_t s_transfer, s_readback;
 /* 仅保存已验证且尚未确认落盘的签发快照；SDK 的清理只作用于运行副本。 */
 static uint8_t s_commit_pending;
+static uint8_t s_owner_mismatch;
 static uint8_t s_probe[sizeof(full_cert_t) + 1U];
 static uint32_t s_vm_status[D_VM_STATUS_SIZE / sizeof(uint32_t)];
 static DEFINE_SPINLOCK(s_live_lock);
@@ -115,6 +116,7 @@ static int registered_layout(const uint8_t *sdk, int length)
 static void clear_live(void)
 {
     s_phase = FULL_CLOSED;
+    s_owner_mismatch = 0U;
     spin_lock(&s_live_lock);
     memset(s_sdk, 0, sizeof(s_sdk));
     memset(s_owner, 0, sizeof(s_owner));
@@ -135,7 +137,15 @@ static void restore_live(const full_cert_t *record, uint16_t target_length)
     s_phase = FULL_READY;
 }
 
-/** @brief 独立槽为空或产品使用旧槽时，读取物理 16/33，禁止单边缺失或错误归属触发重建。 */
+/**
+ * @brief 只读核验物理 VM16/33，区分已确认的归属冲突与不可判定的存储故障。
+ * @param[in] identity 当前身份摘要，32 字节。
+ * @param[in] mode 期望的托管模式。
+ * @param[in] target_length SDK 运行副本可接受的序列化长度。
+ * @param[in] allow_separate_semi 允许独立全托管区与既有半托管凭据并存。
+ * @return 可启动返回 D_OK，单边缺失、损坏、读取失败或归属冲突返回 D_ERR_IO。
+ * @note 唯一工作任务在 clear_live 后调用。只在两条记录均通过既有校验后判定冲突，不写入或擦除 VM。
+ */
 static d_err_t open_legacy(const uint8_t identity[32], uint8_t mode, uint16_t target_length,
                            int allow_separate_semi)
 {
@@ -156,6 +166,9 @@ static d_err_t open_legacy(const uint8_t identity[32], uint8_t mode, uint16_t ta
             /* 已签发的半托管归属占用原槽；独立全托管区首次注册不会修改这些字节。 */
             s_phase = FULL_EMPTY;
             result = D_OK;
+        } else if (stored_mode > 0 &&
+                   (stored_mode != mode || memcmp(s_readback.owner + 8, identity, 32) != 0)) {
+            s_owner_mismatch = 1U;
         }
     }
     memset(&s_readback, 0, sizeof(s_readback));
@@ -168,6 +181,12 @@ d_err_t qwen_legacy_credential_open(const uint8_t identity[32])
     clear_live();
     if (!identity) return D_ERR_INVALID_ARG;
     return open_legacy(identity, D_QWEN_AUTH_MODE, FULL_MAX_SDK, 0);
+}
+
+/** @brief 只读查询最近一次打开时确认的归属冲突；完整合同见 qwen_full_credential.h。 */
+int qwen_credential_owner_mismatched(void)
+{
+    return s_owner_mismatch;
 }
 
 /** @brief 复核或重写本次已签发快照；Flash 已有不同的完整记录或读失败时保持现场。 */

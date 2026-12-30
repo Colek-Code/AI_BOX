@@ -49,6 +49,7 @@ static product_media_alert_state_t s_alert;
 #define PRODUCT_MEDIA_FOREGROUND_MUSIC 2U
 #define PRODUCT_MEDIA_FOREGROUND_VOLUME_FAULT 4U
 #define PRODUCT_MEDIA_RECONCILE_MS 100U
+#define PRODUCT_MEDIA_PROMPT_STOP_WAIT_MS 2500U
 
 /* 独立客户端可同时持有各自维护占用。 */
 typedef struct {
@@ -143,7 +144,7 @@ static d_err_t product_ui_media_permit(void)
 
 /**
  * @brief 标记音乐准备在途，取得提示音前台位并限时等待提示音释放。
- * @return 音量正在应用返回 BUSY；其余返回提示音最多 1500 毫秒等待的结果。
+ * @return 音量正在应用返回 BUSY；其余返回等待提示音停止的结果，最多等待 2500 毫秒以覆盖冷启动 DAC 校准和停止。
  * @note 等待发生在媒体锁外；音乐准备在途标志阻止音量形成循环等待。
  */
 static d_err_t product_ui_media_prepare(void)
@@ -157,7 +158,7 @@ static d_err_t product_ui_media_prepare(void)
     s_music_prepare_in_progress = 1U;
     spin_unlock(&s_media_lock);
     d_local_prompt_foreground_set(PRODUCT_MEDIA_FOREGROUND_MUSIC, 1U);
-    result = d_local_prompt_wait_stopped(1500U);
+    result = d_local_prompt_wait_stopped(PRODUCT_MEDIA_PROMPT_STOP_WAIT_MS);
     spin_lock(&s_media_lock);
     s_music_prepare_in_progress = 0U;
     spin_unlock(&s_media_lock);

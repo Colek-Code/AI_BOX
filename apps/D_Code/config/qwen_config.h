@@ -79,13 +79,16 @@
 #error "Unverified HTTPS requires an explicit diagnostic opt-in"
 #endif
 
-#define D_QWEN_DEVICE_NAME                  "AC791N_DEVICE" // 未使用出厂名且关闭 MAC 命名时使用此固定名。
-/* 出厂命名启用后，合法旧版单码仍沿用MAC/固定名策略；读取、校验或格式错误会报错。 */
-#define D_QWEN_DEVICE_NAME_USE_FACTORY      1 // 1：使用出厂设备名；0：使用下方MAC/固定名策略。
+/* 半托管固定为 YT_ + SHA256(16 字节 ASCII 激活码 + 16 字节原序 NorFlash UUID)
+ * 的前 12 位大写十六进制。无分隔符或结尾零，忽略下列命名选项和 Q1 第三字段。
+ * 旧板切换到此规则前需在服务端解绑并按迁移方案擦除相关 VM 凭据。 */
+#define D_QWEN_DEVICE_NAME                  "AC791N_DEVICE" // 仅全托管使用的固定名。
+/* 全托管启用出厂名后，合法旧单码沿用 MAC/固定名策略，读取或格式错误不回退。 */
+#define D_QWEN_DEVICE_NAME_USE_FACTORY      1 // 全托管 1 使用出厂设备名，0 使用下方 MAC/固定名策略。
 #if D_QWEN_DEVICE_NAME_USE_FACTORY != 0 && D_QWEN_DEVICE_NAME_USE_FACTORY != 1
 #error "D_QWEN_DEVICE_NAME_USE_FACTORY must be 0 or 1"
 #endif
-#define D_QWEN_DEVICE_NAME_USE_BT_MAC       1 // 未启用出厂名或为合法旧版单码时：0用固定名，1由本机蓝牙MAC生成。
+#define D_QWEN_DEVICE_NAME_USE_BT_MAC       1 // 全托管无出厂名时，0 用固定名，1 优先使用本机蓝牙 MAC。
 #if D_QWEN_DEVICE_NAME_USE_BT_MAC != 0 && D_QWEN_DEVICE_NAME_USE_BT_MAC != 1
 #error "D_QWEN_DEVICE_NAME_USE_BT_MAC must be 0 or 1"
 #endif

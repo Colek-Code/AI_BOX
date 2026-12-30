@@ -8,6 +8,29 @@
 #define D_PROMPT_PCM_ONCE 0U
 #define D_PROMPT_PCM_REPEAT 1U
 #define D_PROMPT_PCM_WAKEUP 2U
+
+/** @brief SDK 的 DAC 校准记录读取状态。 */
+typedef enum {
+    D_LOCAL_PROMPT_DAC_TRIM_ABSENT = 0, /**< 读前、读后都确认无此索引。 */
+    D_LOCAL_PROMPT_DAC_TRIM_PRESENT,    /**< 读取完整的 8 字节记录。 */
+    D_LOCAL_PROMPT_DAC_TRIM_UNKNOWN,    /**< 记录异常或无法确认是否缺失。 */
+} d_local_prompt_dac_trim_state_e;
+
+/**
+ * @brief 只读检查 SDK 的 DAC 校准记录。
+ * @return 完整读取返回 PRESENT，确认缺失返回 ABSENT，其他情况返回 UNKNOWN。
+ * @note 仅由空闲的提示音任务在锁外调用，栈上查询缓冲与解码 OPEN 分时使用。
+ */
+d_local_prompt_dac_trim_state_e d_local_prompt_decoder_dac_trim_state(void);
+/**
+ * @brief 以零音量打开一次性 PCM 解码器，交由 SDK 准备 DAC，不提交 START。
+ * @param[in] generation 非零的预热代次。
+ * @return D_OK 表示 OPEN 成功，其他值表示占用、内存或解码错误。
+ * @note 仅由提示音任务串行调用，OPEN 可能阻塞。无论成功与否，调用方均须通过
+ *       d_local_prompt_decoder_stop() 确认释放，释放后另行读回校准状态。
+ */
+d_err_t d_local_prompt_decoder_prepare_dac(uint32_t generation);
+
 /**
  * @brief 以单次模式打开并启动提示音解码。
  * @param[in] generation 非零播放代次。

@@ -19,8 +19,11 @@ try {
     . (Join-Path $PSScriptRoot 'auth_code_download_process.ps1')
     $directory = [IO.Path]::GetFullPath($SdkDirectory)
     $receipt = Get-Content -LiteralPath (Join-Path $directory 'd_code_programmer.json') -Raw | ConvertFrom-Json
-    $factoryName = $receipt.PSObject.Properties['factory_name'] -and $receipt.factory_name
-    if (-not $factoryName -and ($receipt.mode -ne 2 -or $receipt.source -ne 4)) { throw 'Incorrect download configuration.' }
+    # 兼容准备脚本的布尔回执和数字 1，半托管不采信出厂名开关。
+    $factoryName = [string]$receipt.mode -eq '1' -and $receipt.PSObject.Properties['factory_name'] -and
+        (($receipt.factory_name -is [bool] -and $receipt.factory_name) -or [string]$receipt.factory_name -eq '1')
+    $programmer = [string]$receipt.mode -eq '2' -and [string]$receipt.source -eq '4'
+    if (-not $factoryName -and -not $programmer) { throw 'Incorrect download configuration.' }
     foreach ($item in $receipt.sdk_pins.PSObject.Properties) {
         if ((Get-AuthInputHash (Join-Path $directory $item.Name)) -ne $item.Value) { throw ('SDK changed; rebuild and revalidate '+$item.Name) }
     }

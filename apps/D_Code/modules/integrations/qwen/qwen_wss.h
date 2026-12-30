@@ -36,9 +36,10 @@ d_err_t qwen_wss_connect(void);
  */
 void qwen_wss_disconnect(void);
 /**
- * @brief 撤销运输代次，唤醒套接字 I/O，等待双线程退出后释放 TLS 与接收缓冲。
+ * @brief 撤销运输代次，请求接收 BIO 停止，等待双线程退出后释放 TLS 与接收缓冲。
  * @return 完整收尾返回 D_OK；操作锁或已有关闭冲突返回 D_ERR_BUSY。
- * @note 仅生命周期工作任务调用，不能从收发线程等待自身退出。失败不表示资源已释放。
+ * @note 仅生命周期工作任务调用，不能从收发线程等待自身退出。取消不保证立即中断阻塞调用，
+ *       失败不表示资源已释放。
  */
 d_err_t qwen_wss_disconnect_checked(void);
 

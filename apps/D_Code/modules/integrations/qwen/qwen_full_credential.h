@@ -31,6 +31,12 @@ d_err_t qwen_full_credential_open(const uint8_t identity[32], uint32_t format);
  */
 d_err_t qwen_legacy_credential_open(const uint8_t identity[32]);
 /**
+ * @brief 查询最近一次打开凭据时是否确认旧注册归属冲突。
+ * @return 旧注册布局和归属记录均有效但不匹配且不可并存时返回非零，其他情况返回零。
+ * @note 由唯一工作任务在打开返回后串行查询，不访问 VM。下次打开时清零，零不表示打开成功。
+ */
+int qwen_credential_owner_mismatched(void);
+/**
  * @brief 查询本次准备的独立存储是否允许发起首次注册。
  * @return 允许发起首次注册返回非零，否则返回 0。
  * @note 由唯一工作任务查询。

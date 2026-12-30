@@ -26,8 +26,9 @@ try {
     if (-not $values.ContainsKey('D_BUILD_QWEN_AUTH_MODE') -or -not $values.ContainsKey('D_BUILD_QWEN_ACTIVATION_SOURCE')) {
         throw 'Missing Qwen build selection.'
     }
-    # 工厂记录的消费不取决于平台激活来源。
-    $factoryName = $values.ContainsKey('D_BUILD_QWEN_FACTORY_NAME') -and $values['D_BUILD_QWEN_FACTORY_NAME'] -eq '1'
+    # 仅全托管出厂名和半托管烧录器来源消费认证记录。
+    $factoryName = $values['D_BUILD_QWEN_AUTH_MODE'] -eq '1' -and
+        $values.ContainsKey('D_BUILD_QWEN_FACTORY_NAME') -and $values['D_BUILD_QWEN_FACTORY_NAME'] -eq '1'
     $programmer = $values['D_BUILD_QWEN_AUTH_MODE'] -eq '2' -and $values['D_BUILD_QWEN_ACTIVATION_SOURCE'] -eq '4'
     if (-not $factoryName -and -not $programmer) { exit 0 }
     if ($values['D_BUILD_BOARD_TARGET'] -ne '1001' -or $values['D_BUILD_AUTH_CODE_READ'] -ne '1') {

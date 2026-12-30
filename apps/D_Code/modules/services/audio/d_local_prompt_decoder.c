@@ -2,12 +2,14 @@
 #include "config/app_config.h"
 #if D_LOCAL_PROMPT_ENABLE
 #include "d_local_prompt_decoder.h"
+#include "platform/storage/d_vm_status.h"
 #if D_QWEN_WAKEUP_LOCAL_CUE_ENABLE
 #include "framework/d_log.h"
 #endif
 #include "server/server_core.h"
 #include "server/audio_server.h"
 #include "system/includes.h"
+#include "syscfg/syscfg_id.h"
 #include <string.h>
 
 static const int16_t s_prompt_pcm[] = {
@@ -145,13 +147,34 @@ d_err_t d_local_prompt_decoder_stop(void)
 }
 
 /**
- * @brief 配置虚拟 PCM 并在启动前重新核实准入；完整合同见 d_local_prompt_decoder.h。
+ * @brief 结合读取前后的存在位区分缺失与损坏，仅 SDK 负责写入校准记录。
  */
-d_err_t d_local_prompt_decoder_start_checked(uint32_t generation, uint8_t volume, uint8_t pattern,
-    d_err_t (*permit_start)(uint32_t generation))
+d_local_prompt_dac_trim_state_e d_local_prompt_decoder_dac_trim_state(void)
 {
-    union audio_req request = {0};
-    d_err_t result;
+    uint32_t scratch[D_VM_STATUS_SIZE / sizeof(uint32_t)];
+    uint8_t trim[8];
+    int before = d_vm_present(CFG_DAC_TRIM_INFO, scratch);
+    int result = syscfg_read(CFG_DAC_TRIM_INFO, trim, (uint16_t)sizeof(trim));
+    int after = d_vm_present(CFG_DAC_TRIM_INFO, scratch);
+
+    if (result == (int)sizeof(trim)) return D_LOCAL_PROMPT_DAC_TRIM_PRESENT;
+    if (result == VM_READ_DATA_ERR && before == 0 && after == 0) return D_LOCAL_PROMPT_DAC_TRIM_ABSENT;
+    return D_LOCAL_PROMPT_DAC_TRIM_UNKNOWN;
+}
+
+/**
+ * @brief 配置虚拟 PCM 并打开解码器，保留原请求供正常播放继续使用。
+ * @param[in] generation 非零解码代次。
+ * @param[in] volume 初始音量，范围 0 至 100。
+ * @param[in] pattern 单次、循环或唤醒波形。
+ * @param[in,out] request 调用方提供的已清零请求，返回时保留 OPEN 的全部字段。
+ * @return 成功返回 D_OK，参数无效、占用、服务创建或 OPEN 失败返回对应错误。
+ * @note 由提示音任务独占，锁外调用。成功后由调用方负责受检停止。
+ */
+static d_err_t d_local_prompt_decoder_open_internal(uint32_t generation, uint8_t volume,
+    uint8_t pattern, union audio_req *request)
+{
+    if (request == NULL) return D_ERR_INVALID_ARG;
     if (generation == 0U || volume > 100U || s_decoder.server != NULL) return D_ERR_BUSY;
     s_decoder.finished = 0U;
     s_decoder.result = D_OK;
@@ -170,21 +193,40 @@ d_err_t d_local_prompt_decoder_start_checked(uint32_t generation, uint8_t volume
     s_decoder.result = D_OK;
     server_register_event_handler_to_task(s_decoder.server, (void *)(uintptr_t)generation,
                                           d_local_prompt_event, "local_prompt");
-    request.dec.cmd = AUDIO_DEC_OPEN;
-    request.dec.volume = volume;
-    request.dec.channel = 1U;
-    request.dec.sample_rate = s_decoder.wakeup ? 16000U : 8000U;
-    request.dec.output_buf_len = 2048U;
-    request.dec.dec_type = "pcm";
-    request.dec.sample_source = "dac";
-    request.dec.vfs_ops = &s_prompt_vfs;
-    request.dec.file = (FILE *)&s_decoder;
-    request.dec.priority = 0U;
-    if (server_request(s_decoder.server, AUDIO_REQ_DEC, &request) != 0) {
+    request->dec.cmd = AUDIO_DEC_OPEN;
+    request->dec.volume = volume;
+    request->dec.channel = 1U;
+    request->dec.sample_rate = s_decoder.wakeup ? 16000U : 8000U;
+    request->dec.output_buf_len = 2048U;
+    request->dec.dec_type = "pcm";
+    request->dec.sample_source = "dac";
+    request->dec.vfs_ops = &s_prompt_vfs;
+    request->dec.file = (FILE *)&s_decoder;
+    request->dec.priority = 0U;
+    if (server_request(s_decoder.server, AUDIO_REQ_DEC, request) != 0) {
         (void)d_local_prompt_decoder_stop();
         return D_ERR_IO;
     }
     s_decoder.opened = 1U;
+    return D_OK;
+}
+
+/** @brief 只执行 OPEN，避免预热进入播放阶段。 */
+d_err_t d_local_prompt_decoder_prepare_dac(uint32_t generation)
+{
+    union audio_req request = {0};
+    return d_local_prompt_decoder_open_internal(generation, 0U, D_PROMPT_PCM_ONCE, &request);
+}
+
+/**
+ * @brief 配置虚拟 PCM 并在启动前重新核实准入；完整合同见 d_local_prompt_decoder.h。
+ */
+d_err_t d_local_prompt_decoder_start_checked(uint32_t generation, uint8_t volume, uint8_t pattern,
+    d_err_t (*permit_start)(uint32_t generation))
+{
+    union audio_req request = {0};
+    d_err_t result = d_local_prompt_decoder_open_internal(generation, volume, pattern, &request);
+    if (result != D_OK) return result;
     if (permit_start != NULL) {
         result = permit_start(generation);
         if (result != D_OK) return result;

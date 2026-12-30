@@ -18,12 +18,12 @@
 typedef struct {
     uint32_t abi, size; /**< 接口版本及整个结构体字节数，须严格匹配当前库。 */
     uint8_t auth_mode, activation_source, factory_test; /**< 鉴权模式、激活码来源及工厂测试选择，沿用公开配置枚举。 */
-    uint8_t factory_name, mac_name, dialog_mode; /**< 出厂设备名、MAC 名称策略及会话模式，彼此独立。 */
+    uint8_t factory_name, mac_name, dialog_mode; /**< 前两项仅选择全托管出厂名和 MAC 策略，末项为会话模式。 */
     uint8_t upstream_format, downstream_format, opus_cbr; /**< 上下行格式及下行 OPUS 固定码率选择。 */
     uint8_t tls_required, allow_unverified_diagnostic; /**< TLS 校验及明确允许非校验诊断；发布默认严格校验。 */
     uint16_t opus_frame_ms, opus_bitrate_kbps; /**< OPUS 帧长（毫秒）和码率（kbps），下行 OPUS 时受检。 */
     uint32_t upstream_rate, downstream_rate, recorder_bytes, http_timeout_ms; /**< 上下行采样率、录音环形缓冲字节数和 HTTP 超时毫秒数，必须非零。 */
-    char fixed_name[QWEN_ACCESS_NAME_SIZE]; /**< 含 NUL 的固定名称值；不随激活码来源自动替换。 */
+    char fixed_name[QWEN_ACCESS_NAME_SIZE]; /**< 含 NUL 的全托管固定名称，半托管忽略。 */
     char voice[QWEN_ACCESS_VOICE_SIZE]; /**< 含 NUL 且非空的音色标识。 */
 } qwen_access_options_t;
 
@@ -70,15 +70,17 @@ typedef struct {
  * @return D_OK 为首次配置成功；重复成功配置后为 D_ERR_BUSY；参数或回调组合无效为 D_ERR_INVALID_ARG；所需出厂读取端口缺失为 D_ERR_NOT_READY。
  * @note 只在启动装配阶段、会话及身份工作开始前调用，不支持运行中重配。可选工具端口必须成组全有或全无，诊断端口可独立关闭。
  * @note 本函数不读取 Flash，不激活平台、不初始化 SDK 或发起网络请求。成功只证明配置已登记。
+ * @note 仅全托管启用出厂名或半托管选择 PROGRAMMER 时要求 read_record。
  */
 d_err_t qwen_access_configure(const qwen_access_options_t *options,
                               const qwen_access_hooks_t *hooks);
 /**
- * @brief 复制已经准备成功的设备名缓存，不触发身份准备。
+ * @brief 复制全托管已准备的设备名或半托管已发布的有效名称，不返回候选名。
  * @param[out] out 调用方名称缓冲区；非空且容量非零时先将首字节清零。
  * @param[in] capacity 输出字节容量，须容纳完整名称及结尾 NUL。
  * @return D_OK 为已复制含 NUL 的名称；未准备为 D_ERR_NOT_READY；空输出、零容量或容量不足为 D_ERR_INVALID_ARG。
  * @note 在库锁内读取值；不访问 Flash、SDK、网络或私有凭据，空间不足不截断名称。
+ * @note 半托管归属冲突时保留名称供诊断。读取成功不代表运行凭据可用。
  */
 d_err_t qwen_access_get_device_name(char *out, size_t capacity);
 /**
@@ -88,10 +90,10 @@ d_err_t qwen_access_get_device_name(char *out, size_t capacity);
  */
 qwen_activation_error_e qwen_access_identity_error(void);
 /**
- * @brief 由 Qwen 现有工作任务准备一次设备身份，并发布到缓存。
- * @return D_OK 为已准备或本次准备成功；未配置或半托管 MAC 不可用为 D_ERR_NOT_READY；出厂记录错误为 D_ERR_IO；固定名称无效为 D_ERR_INVALID_ARG。
- * @note 调用方必须持有现有准备占用并串行驱动；可能读取出厂 Flash 或 SDK VM，不执行网络 IO。
- * @note 出厂记录错误不静默换身份；合法旧单码没有名称时才沿用原 MAC/固定名策略。发布时受库锁保护，成功后名称不随页面重建。
+ * @brief 工作任务准备全托管设备名，半托管由激活任务在恢复或存盘成功时发布名称。
+ * @return 全托管准备成功或半托管跳过准备返回 D_OK，未配置返回 D_ERR_NOT_READY，出厂记录错误返回 D_ERR_IO，固定名无效返回 D_ERR_INVALID_ARG。
+ * @note 在准备占用内串行调用。全托管可读出厂 Flash 或 SDK VM，合法旧单码沿用 MAC/固定名策略，记录错误不回退。
+ * @note 半托管在此不读出厂记录、MAC 或固定名，D_OK 不表示已经发布设备名。
  */
 d_err_t qwen_access_prepare_identity(void);
 /**

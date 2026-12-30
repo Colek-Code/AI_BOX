@@ -222,6 +222,9 @@ static const d_service_entry_t g_services[] = {
 #if D_PRODUCT_MUSIC_ENABLE
     { "Media ready", product_ui_media_runtime_start, D_SERVICE_POLICY_OPTIONAL },
 #endif
+#if D_LOCAL_PROMPT_ENABLE
+    { "DAC warmup", d_local_prompt_warmup_dac, D_SERVICE_POLICY_OPTIONAL },
+#endif
     { 0, 0, D_SERVICE_POLICY_OPTIONAL },
 };
 

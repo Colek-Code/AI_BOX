@@ -46,11 +46,12 @@ static const char *activation_error_text(qwen_activation_error_e error)
     case QWEN_ACT_ERROR_STORAGE: return "保存失败，请重试";
     case QWEN_ACT_ERROR_VERSION: return "记录版本不支持，请检查固件版本";
     case QWEN_ACT_ERROR_DENIED: return "激活码或凭证不可用，请联系管理员";
-    case QWEN_ACT_ERROR_IDENTITY: return "设备标识不可用，请检查出厂配置";
+    case QWEN_ACT_ERROR_IDENTITY: return "设备标识不可用，请检查存储或出厂记录";
     case QWEN_ACT_ERROR_SOURCE_EMPTY: return "未写入激活码，请通过烧录工具写入";
     case QWEN_ACT_ERROR_SOURCE_READ: return "激活码读取失败，请重试";
     case QWEN_ACT_ERROR_SOURCE_CRC: return "激活码校验失败，请重新烧录";
     case QWEN_ACT_ERROR_STORAGE_READ: return "激活记录读取失败，请重试";
+    case QWEN_ACT_ERROR_CREDENTIAL_MISMATCH: return "设备凭证与当前标识不匹配，请清除凭证后重新激活";
     default: return "响应数据无效，请稍后重试";
     }
 }
